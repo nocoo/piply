@@ -23,7 +23,13 @@ let package = Package(
     ],
     targets: [
         .target(
+            name: "PiplySpawnBridge",
+            path: "Sources/PiplySpawnBridge",
+            publicHeadersPath: "include"
+        ),
+        .target(
             name: "PiplyCore",
+            dependencies: ["PiplySpawnBridge"],
             path: "Sources/PiplyCore",
             resources: [
                 .copy("Resources/Plugins")

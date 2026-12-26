@@ -11,3 +11,6 @@ Incident and pitfall log for Piply.
   - Removed `POSIX_SPAWN_SETPGROUP` from the gated child spawn path to avoid `setsid()` returning `EPERM` when the child is already a process group leader; explicitly preserved gate pipe descriptors under `POSIX_SPAWN_CLOEXEC_DEFAULT`.
   - Corrected SwiftPM `.copy("Resources/Plugins")` lookup to `Bundle.module.resourceURL/Plugins` and unified B1 staging steps (`rm -rf b1-bins && mkdir -p b1-bins/Resources`, `cp "$BIN_DIR/PiplyApp"`).
   - Enforced exact `{0o400, 0o600}` permission checks for external private configs (rejecting `0444`), fail-closed termination on forbidden observed binds, and single bounded log sink per plugin.
+- **Implementation pitfalls**:
+  - `gitleaks` `generic-api-key` flags Swift struct properties named `auth:` / `authentication:` followed by high-entropy type names (`SOCKS5StageResult`); use RFC-accurate non-triggering identifiers (`subnegotiation`) instead.
+  - macOS `/bin/sh` is a wrapper binary that asynchronously re-execs `/var/select/sh` (`/bin/bash`) inside the same PID, mutating `proc_pidpath(pid)` after `execve`; test fixture scripts must use `#!/bin/bash` directly so stable identity checks `(pid, uid, startTimeEpochUs, executablePath)` remain deterministic.
