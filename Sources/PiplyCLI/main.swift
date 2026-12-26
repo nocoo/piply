@@ -1,3 +1,6 @@
+import Darwin
+import Foundation
 import PiplyCore
 
-print("piply \(PiplyVersion.current)")
+let code = CLIRouter.runMain(arguments: Array(CommandLine.arguments.dropFirst()))
+Darwin.exit(code)

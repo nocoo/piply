@@ -1,0 +1,140 @@
+import Foundation
+
+public struct CLIExecutionResult: Sendable, Equatable {
+    public let exitCode: Int32
+    public let stdout: String
+    public let stderr: String
+
+    public init(exitCode: Int32, stdout: String, stderr: String = "") {
+        self.exitCode = exitCode
+        self.stdout = stdout
+        self.stderr = stderr
+    }
+}
+
+public struct CLIErrorPayload: Sendable, Codable, Equatable {
+    public let code: String
+    public let message: String
+}
+
+public struct CLIEnvelope<T: Encodable & Sendable>: Sendable, Encodable {
+    public let ok: Bool
+    public let command: String
+    public let generatedAt: String
+    public let data: T?
+    public let error: CLIErrorPayload?
+
+    public init(ok: Bool, command: String, data: T?, error: CLIErrorPayload? = nil) {
+        self.ok = ok
+        self.command = command
+        self.generatedAt = ISO8601DateFormatter().string(from: Date())
+        self.data = data
+        self.error = error
+    }
+}
+
+public struct ParsedCLIArgs: Sendable, Equatable {
+    public var jsonOutput = false
+    public var quiet = false
+    public var configDir: String?
+    public var requestId: String?
+    public var showVersion = false
+    public var showHelp = false
+    public var showSkill = false
+    public var positionals: [String] = []
+    public var flags: [String: [String]] = [:]
+    public var boolFlags: Set<String> = []
+
+    public func singleValue(_ name: String) -> String? {
+        flags[name]?.last
+    }
+
+    public func allValues(_ name: String) -> [String] {
+        flags[name] ?? []
+    }
+
+    public func hasFlag(_ name: String) -> Bool {
+        boolFlags.contains(name)
+    }
+}
+
+public enum CLIArgParser {
+    private static let valueTakingFlags: Set<String> = [
+        "--config-dir", "--request-id", "--timeout", "--id", "--plugin", "--config-mode",
+        "--name", "--config-file", "--var", "--arg", "--socks", "--metrics", "--control",
+        "--bind-policy", "--executable", "--connect-target", "--echo-target", "-n", "--lines",
+        "--instance"
+    ]
+
+    public static func parse(_ args: [String]) throws -> ParsedCLIArgs {
+        var out = ParsedCLIArgs()
+        var idx = 0
+        while idx < args.count {
+            let token = args[idx]
+            if valueTakingFlags.contains(token) {
+                guard idx + 1 < args.count else {
+                    throw PiplyError(code: .invalidArgs, message: "Missing value for flag '\(token)'.")
+                }
+                idx += 1
+                storeFlagValue(token: token, value: args[idx], into: &out)
+            } else {
+                storeToken(token, into: &out)
+            }
+            idx += 1
+        }
+        return out
+    }
+
+    private static func storeFlagValue(token: String, value: String, into out: inout ParsedCLIArgs) {
+        if token == "--config-dir" {
+            out.configDir = value
+        } else if token == "--request-id" {
+            out.requestId = value
+        } else {
+            out.flags[token, default: []].append(value)
+        }
+    }
+
+    private static func storeToken(_ token: String, into out: inout ParsedCLIArgs) {
+        switch token {
+        case "--json": out.jsonOutput = true
+        case "--quiet", "-q": out.quiet = true
+        case "--version": out.showVersion = true
+        case "--help", "-h": out.showHelp = true
+        case "--skill": out.showSkill = true
+        default:
+            if token.hasPrefix("-") {
+                out.boolFlags.insert(token)
+            } else {
+                out.positionals.append(token)
+            }
+        }
+    }
+}
+
+public enum CLIFormatter {
+    public static func successJSON<T: Encodable & Sendable>(command: String, data: T) -> CLIExecutionResult {
+        let env = CLIEnvelope(ok: true, command: command, data: data)
+        return CLIExecutionResult(exitCode: 0, stdout: encodeJSON(env) + "\n")
+    }
+
+    public static func errorResult(command: String, error: PiplyError, jsonOutput: Bool) -> CLIExecutionResult {
+        if jsonOutput {
+            let payload = CLIErrorPayload(code: error.code.rawValue, message: error.message)
+            let env = CLIEnvelope<JSONValue>(ok: false, command: command, data: nil, error: payload)
+            return CLIExecutionResult(exitCode: error.exitCode, stdout: encodeJSON(env) + "\n")
+        }
+        let msg = "[\(error.code.rawValue)] \(error.message)\n"
+        return CLIExecutionResult(exitCode: error.exitCode, stdout: "", stderr: msg)
+    }
+
+    public static func encodeJSON<T: Encodable>(_ value: T) -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(value),
+              let text = String(bytes: data, encoding: .utf8) else {
+            return "{\"ok\":false}"
+        }
+        return text
+    }
+}

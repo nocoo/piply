@@ -1,0 +1,220 @@
+import Darwin
+import Foundation
+
+public enum CLIRouter {
+    private static let mutatingCommands: Set<String> = [
+        "start", "stop", "restart", "add", "set", "rm", "switch", "cut-flows"
+    ]
+
+    public static func runMain(
+        arguments: [String],
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Int32 {
+        let result = execute(arguments: arguments, environment: environment)
+        if !result.stdout.isEmpty {
+            FileHandle.standardOutput.write(Data(result.stdout.utf8))
+        }
+        if !result.stderr.isEmpty {
+            FileHandle.standardError.write(Data(result.stderr.utf8))
+        }
+        return result.exitCode
+    }
+
+    public static func execute(
+        arguments: [String],
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        isOwnerServer: Bool = false
+    ) -> CLIExecutionResult {
+        let parsed: ParsedCLIArgs
+        do {
+            parsed = try CLIArgParser.parse(arguments)
+        } catch let err as PiplyError {
+            return CLIFormatter.errorResult(command: "cli", error: err, jsonOutput: arguments.contains("--json"))
+        } catch {
+            let err = PiplyError(code: .runtimeError, message: "\(error)")
+            return CLIFormatter.errorResult(command: "cli", error: err, jsonOutput: arguments.contains("--json"))
+        }
+
+        if let fast = handleFastLocalFlags(parsed: parsed) {
+            return fast
+        }
+        guard let cmd = parsed.positionals.first else {
+            return CLIExecutionResult(exitCode: 0, stdout: usageText)
+        }
+
+        do {
+            let paths = try ConfigPaths.resolve(explicitRoot: parsed.configDir, env: environment)
+            if !isOwnerServer, shouldTryOnlineSocket(command: cmd, parsed: parsed) {
+                if let remote = try tryForwardToOnlineOwner(
+                    paths: paths,
+                    arguments: arguments,
+                    parsed: parsed,
+                    command: cmd
+                ) {
+                    return remote
+                }
+            }
+            return try executeLocally(paths: paths, command: cmd, parsed: parsed, isOwnerServer: isOwnerServer)
+        } catch let err as PiplyError {
+            return CLIFormatter.errorResult(command: cmd, error: err, jsonOutput: parsed.jsonOutput)
+        } catch {
+            let err = PiplyError(code: .runtimeError, message: "\(error)")
+            return CLIFormatter.errorResult(command: cmd, error: err, jsonOutput: parsed.jsonOutput)
+        }
+    }
+}
+
+private extension CLIRouter {
+    static let usageText = """
+    piply \(PiplyVersion.current) - Local/LAN SOCKS5 Endpoint Manager
+
+    Usage:
+      piply <command> [options] [--json] [--config-dir <path>]
+
+    Commands:
+      ls | inspect <id> [--raw] | start <id|--all> | stop <id|--all> | restart <id>
+      add | set <id> | rm <id> --yes | probe <id|--all> | logs <id> [-n 100]
+      exits <id> | switch <id> <exit> [--yes] | flows <id> | cut-flows <id> --name <pat> --yes
+      probe-targets <id> | plugin list|show|validate|trust|doctor | config show|get|set|path
+      doctor | request-status <id> | --version | --skill | --help
+    """
+
+    static func handleFastLocalFlags(parsed: ParsedCLIArgs) -> CLIExecutionResult? {
+        if parsed.showVersion {
+            if parsed.jsonOutput {
+                return CLIFormatter.successJSON(command: "version", data: ["version": PiplyVersion.current])
+            }
+            return CLIExecutionResult(exitCode: 0, stdout: "piply \(PiplyVersion.current)\n")
+        }
+        if parsed.showSkill {
+            return CLIExecutionResult(exitCode: 0, stdout: EmbeddedSkill.markdown + "\n")
+        }
+        if parsed.showHelp {
+            return CLIExecutionResult(exitCode: 0, stdout: usageText)
+        }
+        return nil
+    }
+
+    static func shouldTryOnlineSocket(command: String, parsed: ParsedCLIArgs) -> Bool {
+        if command == "request-status" || command == "doctor" {
+            return false
+        }
+        if command == "plugin" {
+            let sub = parsed.positionals.count > 1 ? parsed.positionals[1] : ""
+            return sub == "trust"
+        }
+        if command == "config" {
+            let sub = parsed.positionals.count > 1 ? parsed.positionals[1] : ""
+            return sub == "set"
+        }
+        return true
+    }
+
+    static func tryForwardToOnlineOwner(
+        paths: ConfigPaths,
+        arguments: [String],
+        parsed: ParsedCLIArgs,
+        command: String
+    ) throws -> CLIExecutionResult? {
+        guard FileManager.default.fileExists(atPath: paths.socketURL.path) else {
+            return nil
+        }
+        let reqId = parsed.requestId ?? UUID().uuidString.lowercased()
+        var forwardedArgs = arguments
+        if let cmdIdx = forwardedArgs.firstIndex(of: command) {
+            forwardedArgs.remove(at: cmdIdx)
+        }
+        let req = ControlRPCRequest(requestId: reqId, command: command, arguments: forwardedArgs)
+        do {
+            let resp = try ControlSocketClient().send(request: req, socketURL: paths.socketURL, timeoutSec: 15.0)
+            return CLIExecutionResult(exitCode: resp.exitCode, stdout: resp.stdout, stderr: resp.stderr)
+        } catch let failure as ControlSocketSendFailure {
+            switch failure {
+            case .unavailable:
+                return nil
+            case let .indeterminate(msg):
+                throw PiplyError(
+                    code: .indeterminate,
+                    message: "Request '\(reqId)' state is indeterminate (\(msg)); inspect before retrying."
+                )
+            }
+        }
+    }
+
+    static func requiresOwnerLock(command: String, parsed: ParsedCLIArgs) -> Bool {
+        if mutatingCommands.contains(command) { return true }
+        if command == "plugin" && parsed.positionals.count > 1 && parsed.positionals[1] == "trust" {
+            return true
+        }
+        if command == "config" && parsed.positionals.count > 1 && parsed.positionals[1] == "set" {
+            return true
+        }
+        return false
+    }
+
+    static func executeLocally(
+        paths: ConfigPaths,
+        command: String,
+        parsed: ParsedCLIArgs,
+        isOwnerServer: Bool
+    ) throws -> CLIExecutionResult {
+        var heldLock: FileLock?
+        if !isOwnerServer && requiresOwnerLock(command: command, parsed: parsed) {
+            heldLock = try acquireOfflineOwnerLock(paths: paths)
+        }
+        defer { heldLock?.release() }
+        let ctx = CLIContext(paths: paths, ownerTag: isOwnerServer ? "app" : "cli")
+        return try dispatchCommand(ctx: ctx, command: command, parsed: parsed)
+    }
+
+    static func acquireOfflineOwnerLock(paths: ConfigPaths) throws -> FileLock {
+        let deadline = Date().addingTimeInterval(0.3)
+        while true {
+            if let lock = try FileLock.acquire(at: paths.ownerLockURL, nonBlocking: true) {
+                return lock
+            }
+            if Date() >= deadline {
+                throw PiplyError(
+                    code: .runtimeError,
+                    message: "Piply owner lock is currently held by an active app session; retry shortly."
+                )
+            }
+            Thread.sleep(forTimeInterval: 0.03)
+        }
+    }
+
+    typealias CommandHandler = @Sendable (CLIContext, ParsedCLIArgs) throws -> CLIExecutionResult
+
+    static let commandTable: [String: CommandHandler] = [
+        "ls": CLICommands.listInstances,
+        "inspect": CLICommands.inspectInstance,
+        "start": CLICommands.startInstances,
+        "stop": CLICommands.stopInstances,
+        "restart": CLICommands.restartInstance,
+        "add": CLICommands.addInstance,
+        "set": CLICommands.setInstance,
+        "rm": CLICommands.removeInstance,
+        "probe": CLICommands.probeInstances,
+        "logs": CLICommands.readLogs,
+        "exits": CLICapabilityCommands.listExits,
+        "switch": CLICapabilityCommands.switchExit,
+        "flows": CLICapabilityCommands.listFlows,
+        "cut-flows": CLICapabilityCommands.cutFlows,
+        "probe-targets": CLICapabilityCommands.probeTargets,
+        "plugin": CLICapabilityCommands.handlePlugin,
+        "config": CLICapabilityCommands.handleConfig,
+        "doctor": CLICapabilityCommands.runDoctor,
+        "request-status": CLICapabilityCommands.queryRequestStatus
+    ]
+
+    static func dispatchCommand(
+        ctx: CLIContext,
+        command: String,
+        parsed: ParsedCLIArgs
+    ) throws -> CLIExecutionResult {
+        guard let handler = commandTable[command] else {
+            throw PiplyError(code: .invalidArgs, message: "Unknown command '\(command)'.")
+        }
+        return try handler(ctx, parsed)
+    }
+}
