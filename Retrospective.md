@@ -1,0 +1,13 @@
+# Retrospective
+
+Incident and pitfall log for Piply.
+
+## 2026-12-27
+
+- **Pre-implementation architecture review (4 rounds via `hc` / Codex)**:
+  - Separated plugin operations by mandatory `effectClass` (`passiveRead` / `activeProbe` / `mutation` / `sensitiveRead`) after binary inspection revealed `yamabiko 312.25` `GET /nodes` executes active UDP target probes and `GET /config` returns raw `text/plain` source configuration.
+  - Split flow termination into `flows.cutById` (marked `unsupported` for `yamabiko 312.25`) and `flows.cutByName` after confirming `POST /flows/cut` matches by `name` and dot-prefixed suffixes rather than single flow IDs.
+  - Replaced listener-only TCP checks with per-descriptor connection attribution (`LOCAL_PEERPID`/`LOCAL_PEERCRED` on Unix sockets; reversed `TSI_S_ESTABLISHED` 4-tuple matching via `libproc` on loopback TCP) before sending any control mutation bytes.
+  - Removed `POSIX_SPAWN_SETPGROUP` from the gated child spawn path to avoid `setsid()` returning `EPERM` when the child is already a process group leader; explicitly preserved gate pipe descriptors under `POSIX_SPAWN_CLOEXEC_DEFAULT`.
+  - Corrected SwiftPM `.copy("Resources/Plugins")` lookup to `Bundle.module.resourceURL/Plugins` and unified B1 staging steps (`rm -rf b1-bins && mkdir -p b1-bins/Resources`, `cp "$BIN_DIR/PiplyApp"`).
+  - Enforced exact `{0o400, 0o600}` permission checks for external private configs (rejecting `0444`), fail-closed termination on forbidden observed binds, and single bounded log sink per plugin.
