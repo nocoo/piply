@@ -1,0 +1,264 @@
+{
+  "schemaVersion": 1,
+  "id": "yamabiko",
+  "name": "Yamabiko",
+  "summary": "Local SOCKS5/HTTP transport managed via yamabiko with optional passive metrics and authenticated local control.",
+  "binary": {
+    "executable": "yamabiko",
+    "searchPaths": [
+      "bin/yamabiko",
+      "/opt/homebrew/bin/yamabiko",
+      "/usr/local/bin/yamabiko",
+      "~/.local/bin/yamabiko"
+    ],
+    "versionArgs": ["-version"],
+    "versionStreams": "both"
+  },
+  "runtime": {
+    "args": ["-config", "{{config_path}}"],
+    "configModes": ["externalConfig", "template"],
+    "templateFile": "templates/yamabiko.toml.tmpl",
+    "renderedFileExtension": "toml",
+    "templateVariables": [
+      { "name": "socks_host", "type": "host", "escape": "tomlString", "required": false, "defaultValue": "127.0.0.1" },
+      { "name": "socks_port", "type": "port", "escape": "none", "required": true },
+      { "name": "metrics_addr", "type": "hostPort", "escape": "tomlString", "required": false, "defaultValue": "" },
+      { "name": "control_addr", "type": "string", "escape": "tomlString", "required": false, "defaultValue": "" }
+    ],
+    "logSink": {
+      "mode": "nativeRotatingFile",
+      "flagArgs": ["-log", "{{log_path}}"],
+      "discardStdio": true,
+      "maxRetainedBytes": 2097152,
+      "detachedOutputPolicy": "nativeRotating"
+    },
+    "gracefulShutdown": {
+      "preferOperation": "lifecycle.gracefulQuit",
+      "signal": "SIGTERM",
+      "timeoutSec": 3
+    },
+    "networkRecovery": "probeThenRestart",
+    "logRedactPatterns": [
+      "tsubasa://\\S+",
+      "(?i)(password|token|secret|key)\\s*[=:]\\s*\\S+"
+    ],
+    "nonRetryableExitCodes": [2],
+    "nonRetryableLogPatterns": [
+      "address already in use",
+      "missing config",
+      "bad config"
+    ]
+  },
+  "proxy": {
+    "protocols": ["socks5", "http"],
+    "defaultHost": "127.0.0.1",
+    "supportsUDP": true,
+    "allowLANBinding": false
+  },
+  "health": {
+    "probe": "socks5Handshake",
+    "readinessTimeoutSec": 12,
+    "logSignals": [
+      { "pattern": "the exit takes streams", "badge": "Streams", "severity": "ok" },
+      { "pattern": "PACKET MODE", "badge": "Packet Mode", "severity": "warning" }
+    ]
+  },
+  "endpoints": {
+    "metrics": {
+      "transport": "loopbackHttp",
+      "optional": true
+    },
+    "control": {
+      "transport": "loopbackOrUnixHttp",
+      "optional": true
+    }
+  },
+  "operations": [
+    {
+      "id": "telemetry.metrics",
+      "endpointRef": "metrics",
+      "effectClass": "passiveRead",
+      "supported": true,
+      "method": "GET",
+      "pathTemplate": "/",
+      "bodyBinding": { "mode": "none" },
+      "acceptedStatuses": [{ "code": 200, "outcome": "ok" }],
+      "responseContentType": "application/json",
+      "timeoutMs": 2000,
+      "maxResponseBytes": 262144,
+      "projection": [
+        { "key": "rttMs", "paths": ["rtt_ms"], "valueType": "double", "unit": "ms", "required": true },
+        { "key": "minRttMs", "paths": ["min_rtt_ms"], "valueType": "double", "unit": "ms", "required": false },
+        { "key": "lossPct", "paths": ["loss_pct"], "valueType": "double", "unit": "%", "required": false },
+        { "key": "bandwidthMbps", "paths": ["btlbw_mbps"], "valueType": "double", "unit": "Mbps", "required": false },
+        { "key": "bytesUp", "paths": ["bytes_up"], "valueType": "uint64", "unit": "bytes", "required": false },
+        { "key": "bytesDown", "paths": ["bytes_down"], "valueType": "uint64", "unit": "bytes", "required": false },
+        { "key": "secured", "paths": ["secured"], "valueType": "bool", "required": false },
+        { "key": "hops", "paths": ["hops"], "valueType": "array", "required": false }
+      ]
+    },
+    {
+      "id": "telemetry.status",
+      "endpointRef": "control",
+      "effectClass": "passiveRead",
+      "supported": true,
+      "method": "GET",
+      "pathTemplate": "/status",
+      "bodyBinding": { "mode": "none" },
+      "acceptedStatuses": [{ "code": 200, "outcome": "ok" }],
+      "responseContentType": "application/json",
+      "timeoutMs": 2000,
+      "maxResponseBytes": 262144,
+      "projection": [
+        { "key": "activeExit", "paths": ["active"], "valueType": "string", "required": false },
+        { "key": "version", "paths": ["version"], "valueType": "string", "required": false },
+        { "key": "exits", "paths": ["exits"], "valueType": "stringArray", "required": false },
+        { "key": "stats", "paths": ["stats"], "valueType": "object", "required": false }
+      ]
+    },
+    {
+      "id": "exits.probeTargets",
+      "endpointRef": "control",
+      "effectClass": "activeProbe",
+      "supported": true,
+      "method": "GET",
+      "pathTemplate": "/nodes",
+      "bodyBinding": { "mode": "none" },
+      "acceptedStatuses": [
+        { "code": 200, "outcome": "ok" },
+        { "code": 404, "outcome": "unsupported" }
+      ],
+      "responseContentType": "application/json",
+      "timeoutMs": 8000,
+      "maxResponseBytes": 524288,
+      "projection": [
+        { "key": "nodes", "paths": ["nodes", "exits"], "valueType": "array", "required": false }
+      ]
+    },
+    {
+      "id": "exits.select",
+      "endpointRef": "control",
+      "effectClass": "mutation",
+      "supported": true,
+      "method": "POST",
+      "pathTemplate": "/switch",
+      "queryBindings": [
+        { "queryName": "exit", "inputKey": "exitName", "required": true, "nonEmpty": true }
+      ],
+      "bodyBinding": { "mode": "none" },
+      "acceptedStatuses": [
+        { "code": 200, "outcome": "applied" },
+        { "code": 202, "outcome": "pendingRestart", "contentType": "text/plain" },
+        { "code": 400, "outcome": "rejected" },
+        { "code": 502, "outcome": "rejected" }
+      ],
+      "responseContentType": "application/json",
+      "timeoutMs": 5000,
+      "maxResponseBytes": 65536,
+      "reconcileOperation": "telemetry.status",
+      "mayPersistExternalConfig": true,
+      "projection": [
+        { "key": "moved", "paths": ["moved", "active", "exit"], "valueType": "string", "required": false }
+      ]
+    },
+    {
+      "id": "flows.list",
+      "endpointRef": "control",
+      "effectClass": "passiveRead",
+      "supported": true,
+      "method": "GET",
+      "pathTemplate": "/flows",
+      "bodyBinding": { "mode": "none" },
+      "acceptedStatuses": [
+        { "code": 200, "outcome": "ok" },
+        { "code": 404, "outcome": "unsupported" }
+      ],
+      "responseContentType": "application/json",
+      "timeoutMs": 2000,
+      "maxResponseBytes": 524288,
+      "projection": [
+        { "key": "flows", "paths": ["flows"], "valueType": "array", "required": true }
+      ]
+    },
+    {
+      "id": "flows.cutById",
+      "effectClass": "mutation",
+      "supported": false,
+      "unsupportedReason": "yamabiko 312.25 POST /flows/cut selects by name and dot-prefixed suffix; single-ID flow cut is unsupported."
+    },
+    {
+      "id": "flows.cutByName",
+      "endpointRef": "control",
+      "effectClass": "mutation",
+      "supported": true,
+      "method": "POST",
+      "pathTemplate": "/flows/cut",
+      "queryBindings": [
+        { "queryName": "name", "inputKey": "name", "required": true, "nonEmpty": true }
+      ],
+      "bodyBinding": { "mode": "none" },
+      "acceptedStatuses": [
+        { "code": 200, "outcome": "applied" },
+        { "code": 400, "outcome": "rejected" },
+        { "code": 404, "outcome": "unsupported" }
+      ],
+      "responseContentType": "application/json",
+      "timeoutMs": 3000,
+      "maxResponseBytes": 65536,
+      "reconcileOperation": "flows.list",
+      "requiresGroupConfirmation": true,
+      "matchScopeDescription": "Closes all active flows matching exact host name or dot-prefixed subdomain suffix (.name).",
+      "projection": [
+        { "key": "closed", "paths": ["closed"], "valueType": "int", "required": false }
+      ]
+    },
+    {
+      "id": "remoteConfig",
+      "endpointRef": "control",
+      "effectClass": "sensitiveRead",
+      "supported": false,
+      "unsupportedReason": "Disabled because GET /config returns raw text/plain source configuration without redaction projection."
+    },
+    {
+      "id": "remoteLogs",
+      "endpointRef": "control",
+      "effectClass": "sensitiveRead",
+      "supported": true,
+      "method": "GET",
+      "pathTemplate": "/logs",
+      "queryBindings": [
+        { "queryName": "after", "inputKey": "cursor", "required": false, "nonEmpty": false }
+      ],
+      "bodyBinding": { "mode": "none" },
+      "acceptedStatuses": [
+        { "code": 200, "outcome": "ok" },
+        { "code": 400, "outcome": "rejected" }
+      ],
+      "responseContentType": "application/json",
+      "timeoutMs": 2000,
+      "maxResponseBytes": 262144,
+      "projection": [
+        { "key": "lines", "paths": ["lines"], "valueType": "array", "required": false },
+        { "key": "last", "paths": ["last"], "valueType": "string", "required": false }
+      ]
+    },
+    {
+      "id": "lifecycle.gracefulQuit",
+      "endpointRef": "control",
+      "effectClass": "mutation",
+      "supported": true,
+      "method": "POST",
+      "pathTemplate": "/quit",
+      "bodyBinding": { "mode": "none" },
+      "acceptedStatuses": [
+        { "code": 200, "outcome": "applied", "contentType": "text/plain" },
+        { "code": 405, "outcome": "unsupported" },
+        { "code": 501, "outcome": "unsupported" }
+      ],
+      "responseContentType": "text/plain",
+      "timeoutMs": 2000,
+      "maxResponseBytes": 4096,
+      "projection": []
+    }
+  ]
+}

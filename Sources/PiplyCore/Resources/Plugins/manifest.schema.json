@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Piply Plugin Manifest v1",
+  "type": "object",
+  "required": ["schemaVersion", "id", "name", "summary", "binary", "runtime", "proxy", "health"],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$" },
+    "name": { "type": "string", "minLength": 1 },
+    "summary": { "type": "string", "minLength": 1 },
+    "binary": {
+      "type": "object",
+      "required": ["executable"],
+      "properties": {
+        "executable": { "type": "string", "minLength": 1 },
+        "searchPaths": { "type": "array", "items": { "type": "string" } },
+        "versionArgs": { "type": "array", "items": { "type": "string" } },
+        "versionStreams": { "type": "string", "enum": ["stdout", "stderr", "both"] }
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "required": ["args", "configModes", "logSink"],
+      "properties": {
+        "args": { "type": "array", "items": { "type": "string" } },
+        "configModes": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["externalConfig", "template", "none"] },
+          "minItems": 1
+        },
+        "templateFile": { "type": "string" },
+        "renderedFileExtension": { "type": "string" },
+        "templateVariables": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "type"],
+            "properties": {
+              "name": { "type": "string" },
+              "type": { "type": "string", "enum": ["string", "int", "bool", "host", "port", "hostPort"] },
+              "escape": { "type": "string", "enum": ["none", "tomlString", "yamlString", "jsonString"] },
+              "required": { "type": "boolean" },
+              "defaultValue": { "type": "string" }
+            }
+          }
+        },
+        "logSink": {
+          "type": "object",
+          "required": ["mode"],
+          "properties": {
+            "mode": { "type": "string", "enum": ["nativeRotatingFile", "hostManagedFile"] },
+            "flagArgs": { "type": "array", "items": { "type": "string" } },
+            "discardStdio": { "type": "boolean" },
+            "maxRetainedBytes": { "type": "integer", "minimum": 65536 },
+            "detachedOutputPolicy": { "type": "string", "enum": ["nativeRotating", "boundedTruncate", "discardAfterStart"] }
+          }
+        },
+        "gracefulShutdown": {
+          "type": "object",
+          "properties": {
+            "preferOperation": { "type": "string" },
+            "signal": { "type": "string", "enum": ["SIGTERM", "SIGINT"] },
+            "timeoutSec": { "type": "integer", "minimum": 1, "maximum": 30 }
+          }
+        },
+        "networkRecovery": { "type": "string", "enum": ["none", "probeThenRestart", "restartImmediately"] },
+        "logRedactPatterns": { "type": "array", "items": { "type": "string" } },
+        "nonRetryableExitCodes": { "type": "array", "items": { "type": "integer" } },
+        "nonRetryableLogPatterns": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "proxy": {
+      "type": "object",
+      "required": ["protocols", "defaultHost"],
+      "properties": {
+        "protocols": { "type": "array", "items": { "type": "string", "enum": ["socks5", "http"] }, "minItems": 1 },
+        "defaultHost": { "type": "string" },
+        "supportsUDP": { "type": "boolean" },
+        "allowLANBinding": { "type": "boolean" }
+      }
+    },
+    "health": {
+      "type": "object",
+      "required": ["probe"],
+      "properties": {
+        "probe": { "type": "string", "enum": ["socks5Handshake"] },
+        "readinessTimeoutSec": { "type": "integer", "minimum": 1, "maximum": 60 },
+        "logSignals": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["pattern", "badge", "severity"],
+            "properties": {
+              "pattern": { "type": "string" },
+              "badge": { "type": "string" },
+              "severity": { "type": "string", "enum": ["ok", "warning", "error"] }
+            }
+          }
+        }
+      }
+    },
+    "endpoints": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "required": ["transport", "optional"],
+        "properties": {
+          "transport": { "type": "string", "enum": ["loopbackHttp", "unixHttp", "loopbackOrUnixHttp"] },
+          "optional": { "type": "boolean" }
+        }
+      }
+    },
+    "operations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "effectClass", "supported"],
+        "properties": {
+          "id": { "type": "string" },
+          "endpointRef": { "type": "string" },
+          "effectClass": { "type": "string", "enum": ["passiveRead", "activeProbe", "mutation", "sensitiveRead"] },
+          "supported": { "type": "boolean" },
+          "unsupportedReason": { "type": "string" },
+          "method": { "type": "string", "enum": ["GET", "POST"] },
+          "pathTemplate": { "type": "string" },
+          "queryBindings": { "type": "array" },
+          "bodyBinding": { "type": "object" },
+          "acceptedStatuses": { "type": "array" },
+          "responseContentType": { "type": "string", "enum": ["application/json", "text/plain"] },
+          "projection": { "type": "array" },
+          "timeoutMs": { "type": "integer", "minimum": 100, "maximum": 10000 },
+          "maxResponseBytes": { "type": "integer", "minimum": 256, "maximum": 2097152 },
+          "reconcileOperation": { "type": "string" },
+          "requiresGroupConfirmation": { "type": "boolean" },
+          "matchScopeDescription": { "type": "string" },
+          "mayPersistExternalConfig": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}

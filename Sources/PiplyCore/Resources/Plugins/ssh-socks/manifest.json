@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "id": "ssh-socks",
+  "name": "SSH Dynamic Forward",
+  "summary": "Local SOCKS5 listener backed by noninteractive foreground OpenSSH dynamic port forwarding.",
+  "binary": {
+    "executable": "/usr/bin/ssh",
+    "searchPaths": ["/usr/bin/ssh"],
+    "versionArgs": ["-V"],
+    "versionStreams": "stderr"
+  },
+  "runtime": {
+    "args": [
+      "-N",
+      "-T",
+      "-o", "BatchMode=yes",
+      "-o", "ExitOnForwardFailure=yes",
+      "-o", "StrictHostKeyChecking=yes",
+      "-o", "ForkAfterAuthentication=no",
+      "-o", "ControlMaster=no",
+      "-o", "ControlPath=none",
+      "-o", "ConnectTimeout=10",
+      "-o", "ServerAliveInterval=15",
+      "-o", "ServerAliveCountMax=3",
+      "-D", "{{socks_host}}:{{socks_port}}",
+      "--",
+      "{{ssh_target}}"
+    ],
+    "configModes": ["none"],
+    "templateVariables": [
+      { "name": "socks_host", "type": "host", "escape": "none", "required": false, "defaultValue": "127.0.0.1" },
+      { "name": "socks_port", "type": "port", "escape": "none", "required": true },
+      { "name": "ssh_target", "type": "string", "escape": "none", "required": true }
+    ],
+    "logSink": {
+      "mode": "hostManagedFile",
+      "discardStdio": false,
+      "maxRetainedBytes": 2097152,
+      "detachedOutputPolicy": "boundedTruncate"
+    },
+    "gracefulShutdown": {
+      "signal": "SIGTERM",
+      "timeoutSec": 2
+    },
+    "networkRecovery": "restartImmediately",
+    "logRedactPatterns": [
+      "(?i)(passphrase|password|token|secret)\\s*[=:]\\s*\\S+"
+    ],
+    "nonRetryableExitCodes": [255],
+    "nonRetryableLogPatterns": [
+      "Permission denied",
+      "Host key verification failed",
+      "Could not request local forwarding",
+      "Address already in use"
+    ]
+  },
+  "proxy": {
+    "protocols": ["socks5"],
+    "defaultHost": "127.0.0.1",
+    "supportsUDP": false,
+    "allowLANBinding": false
+  },
+  "health": {
+    "probe": "socks5Handshake",
+    "readinessTimeoutSec": 12,
+    "logSignals": []
+  },
+  "endpoints": {},
+  "operations": []
+}
