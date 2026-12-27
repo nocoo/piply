@@ -84,7 +84,8 @@ public struct EnvironmentDiagnosticsSnapshot: Sendable, Codable, Equatable {
 
     public static func inspect(
         paths: ConfigPaths,
-        expectedCLIPath: String? = nil
+        expectedCLIPath: String? = nil,
+        knownOnlineOwner: Bool? = nil
     ) -> EnvironmentDiagnosticsSnapshot {
         var info = stat()
         let rootMode: String
@@ -100,7 +101,12 @@ public struct EnvironmentDiagnosticsSnapshot: Sendable, Codable, Equatable {
         let sockValid = (try? ControlSocketSecurity.validateSocketPath(paths.socketURL)) != nil
         var sinfo = stat()
         let sockExists = lstat(paths.socketURL.path, &sinfo) == 0 && (sinfo.st_mode & S_IFMT) == S_IFSOCK
-        let online = sockValid && sockExists && ControlSocketClient().ping(socketURL: paths.socketURL, timeoutSec: 0.3)
+        let online: Bool
+        if let knownOnlineOwner {
+            online = sockValid && sockExists && knownOnlineOwner
+        } else {
+            online = sockValid && sockExists && ControlSocketClient().ping(socketURL: paths.socketURL, timeoutSec: 0.3)
+        }
         let linkObs: CLISymlinkObservation
         if paths.isTestMode {
             linkObs = .isolatedInTestMode

@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 
 public struct UpgradeAcceptanceReceipt: Sendable, Codable, Equatable {
@@ -149,22 +150,64 @@ public struct UpgradeAcceptanceStore: Sendable {
         return liveSHA.lowercased() == targetSHA
     }
 
-    /// Streams the file in 64 KiB chunks so large binaries never allocate whole-file buffers in RAM.
+    private struct FileDigestKey: Hashable, Sendable {
+        let dev: dev_t
+        let ino: ino_t
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+    }
+
+    private final class DigestCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [FileDigestKey: String] = [:]
+
+        func get(_ key: FileDigestKey) -> String? {
+            lock.lock(); defer { lock.unlock() }; return entries[key]
+        }
+
+        func set(_ key: FileDigestKey, value: String) {
+            lock.lock()
+            if entries.count >= 8 { entries.removeAll(keepingCapacity: true) }
+            entries[key] = value
+            lock.unlock()
+        }
+    }
+
+    private static let digestCache = DigestCache()
+
+    /// Streams the file via POSIX read with a single 32 KiB buffer so large binaries never bloat Malloc Small.
     public static func fileSHA256Hex(atPath path: String) -> String? {
-        let resolved = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
-        guard let handle = try? FileHandle(forReadingFrom: resolved) else { return nil }
-        defer { try? handle.close() }
+        let resolved = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+        var st = stat()
+        guard stat(resolved, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        let key = FileDigestKey(
+            dev: st.st_dev,
+            ino: st.st_ino,
+            size: st.st_size,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec
+        )
+        let fd = Darwin.open(resolved, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        if let cached = digestCache.get(key) { return cached }
+
         var hasher = SHA256()
+        var buffer = [UInt8](repeating: 0, count: 32_768)
         while true {
-            let chunk: Data?
-            do {
-                chunk = try handle.read(upToCount: 65_536)
-            } catch {
+            let bytesRead = buffer.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress, $0.count) }
+            if bytesRead < 0 {
+                if errno == EINTR { continue }
                 return nil
             }
-            guard let data = chunk, !data.isEmpty else { break }
-            hasher.update(data: data)
+            if bytesRead == 0 { break }
+            buffer.withUnsafeBytes { raw in
+                hasher.update(bufferPointer: UnsafeRawBufferPointer(start: raw.baseAddress, count: bytesRead))
+            }
         }
-        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        let hex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        digestCache.set(key, value: hex)
+        return hex
     }
 }

@@ -87,6 +87,7 @@ extension InstanceSupervisor {
         let privatePorts = collectPrivatePorts(for: instance)
         let requireSOCKS = probe == "socks5Handshake"
         var sawInspectionFailure = false
+        var pollCount = 0
         while Date() < deadline {
             if isShuttingDown() {
                 throw PiplyError(code: .requestConflict, message: "Owner is shutting down during readiness wait.")
@@ -94,7 +95,7 @@ extension InstanceSupervisor {
             try assertProcessStillAlive(instanceId: instance.id, identity: identity)
             guard let sockets = inspector.inspectListeningSockets(pid: identity.pid) else {
                 sawInspectionFailure = true
-                Thread.sleep(forTimeInterval: 0.02)
+                Thread.sleep(forTimeInterval: 0.03)
                 continue
             }
             sawInspectionFailure = false
@@ -117,7 +118,8 @@ extension InstanceSupervisor {
             ) {
                 return
             }
-            Thread.sleep(forTimeInterval: 0.025)
+            pollCount += 1
+            Thread.sleep(forTimeInterval: pollCount < 10 ? 0.025 : 0.06)
         }
         throw readinessTimeoutError(instance: instance, sawInspectionFailure: sawInspectionFailure)
     }

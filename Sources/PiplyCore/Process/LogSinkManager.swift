@@ -94,17 +94,20 @@ public enum LogSinkManager {
             return LogTailSnapshot(lines: [], nextOffset: 0, fileInode: 0, truncatedByBytes: false, latestSignal: nil)
         }
         let inode = currentInode(at: logURL)
-        let handle = try FileHandle(forReadingFrom: logURL)
-        defer { try? handle.close() }
-        let fileSize = try handle.seekToEnd()
-        let byteCap = UInt64(max(1, maxBytes))
-        let rotated = expectedInode != nil && expectedInode != inode
-        let effectiveMin: UInt64 = (rotated || minOffset > fileSize) ? 0 : minOffset
-        let capStart = fileSize > byteCap ? (fileSize - byteCap) : 0
-        let effectiveStart = max(effectiveMin, capStart)
-        let toRead = Int(min(byteCap, fileSize - effectiveStart))
-        try handle.seek(toOffset: effectiveStart)
-        let data = toRead > 0 ? ((try handle.read(upToCount: toRead)) ?? Data()) : Data()
+        let (effectiveStart, effectiveMin, fileSize, byteCap, data) = try autoreleasepool {
+            let handle = try FileHandle(forReadingFrom: logURL)
+            defer { try? handle.close() }
+            let size = try handle.seekToEnd()
+            let cap = UInt64(max(1, maxBytes))
+            let rotated = expectedInode != nil && expectedInode != inode
+            let minOff: UInt64 = (rotated || minOffset > size) ? 0 : minOffset
+            let capStart = size > cap ? (size - cap) : 0
+            let start = max(minOff, capStart)
+            let toRead = Int(min(cap, size - start))
+            try handle.seek(toOffset: start)
+            let chunk = toRead > 0 ? ((try handle.read(upToCount: toRead)) ?? Data()) : Data()
+            return (start, minOff, size, cap, chunk)
+        }
         let nextOff = effectiveStart + UInt64(data.count)
         let rawText = decodeUTF8Safe(data)
         let sanitized = redactor.redactAndSanitize(rawText)
