@@ -1,3 +1,4 @@
+import AppKit
 import PiplyCore
 import SwiftUI
 
@@ -86,35 +87,71 @@ struct InstanceEditorSheet: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text(existing == nil ? "Add SOCKS5 Instance" : "Edit \(existing?.id ?? "")")
-                .font(PiplyTheme.title)
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(existing == nil ? "Add SOCKS5 Instance" : "Edit \(existing?.id ?? "")")
+                        .font(.system(size: 20, weight: .bold))
+                    Text("Configure plugin runtime, external file, and local loopback endpoints.")
+                        .font(PiplyTheme.caption)
+                        .foregroundStyle(PiplyTheme.detail)
+                }
+                Spacer()
+            }
+            .padding(.horizontal, 24)
+            .padding(.top, 22)
+            .padding(.bottom, 14)
+
+            Divider().opacity(0.45)
 
             if plugins.isEmpty {
-                Text("No plugins were discovered. Check plugin resources before adding an instance.")
-                    .font(PiplyTheme.caption)
-                    .foregroundStyle(PiplyTheme.danger)
+                PiplyEmptyState(
+                    symbol: "puzzlepiece.extension",
+                    title: "No Plugins Discovered",
+                    description: "Verify bundled or user plugin manifests before adding an instance.",
+                    minHeight: 180
+                )
             } else {
                 ScrollView {
                     formFields
+                        .padding(.horizontal, 24)
+                        .padding(.vertical, 18)
                 }
-                .frame(maxHeight: 460)
+                .frame(maxHeight: 500)
             }
+
             if let validationError {
-                Text(validationError).font(PiplyTheme.caption).foregroundStyle(PiplyTheme.danger)
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                    Text(validationError)
+                        .font(PiplyTheme.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundStyle(PiplyTheme.danger)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(PiplyTheme.danger.opacity(0.1), in: .rect(cornerRadius: 12, style: .continuous))
+                .padding(.horizontal, 24)
+                .padding(.bottom, 10)
             }
-            HStack {
+
+            Divider().opacity(0.45)
+            HStack(spacing: 10) {
                 Spacer()
                 Button("Cancel", action: onCancel)
                     .buttonStyle(PiplyButtonStyle(role: .secondary))
                     .disabled(saving)
-                Button(saving ? "Saving…" : "Save", action: submit)
+                Button(saving ? "Saving…" : "Save Instance", action: submit)
                     .buttonStyle(PiplyButtonStyle(role: .primary))
                     .disabled(plugins.isEmpty || saving)
             }
+            .padding(.horizontal, 24)
+            .padding(.vertical, 14)
         }
-        .padding(20)
-        .frame(width: 480)
+        .frame(width: 540)
+        .background(PiplyTheme.canvas)
+        .tint(PiplyTheme.accent)
         .onChange(of: pluginId) { _, _ in
             if !allowedConfigModes.contains(configMode), let first = allowedConfigModes.first {
                 configMode = first
@@ -123,42 +160,89 @@ struct InstanceEditorSheet: View {
     }
 
     private var formFields: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            labeledField("Instance ID") {
-                TextField("e.g. node1", text: $id).piplyField().disabled(existing != nil)
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    labeledField("Instance ID") {
+                        TextField("e.g. us1", text: $id).piplyField().disabled(existing != nil)
+                    }
+                    labeledField("Display Name") {
+                        TextField("US1 (10808)", text: $name).piplyField()
+                    }
+                }
+                HStack(spacing: 12) {
+                    labeledField("Plugin") {
+                        PiplySelectMenu(
+                            title: "Plugin",
+                            options: plugins.map { ($0.manifest.id, $0.manifest.name) },
+                            selection: $pluginId
+                        )
+                    }
+                    labeledField("Config Source") {
+                        PiplySelectMenu(
+                            title: "Config Source",
+                            options: allowedConfigModes.map { ($0, Self.modeLabel($0)) },
+                            selection: $configMode
+                        )
+                    }
+                }
             }
-            labeledField("Display Name") {
-                TextField("Node 1", text: $name).piplyField()
+            .padding(16)
+            .preferenceSurface(cornerRadius: 16)
+
+            VStack(alignment: .leading, spacing: 12) {
+                configSourceInputs
+                labeledField("Executable Override (Optional)") {
+                    HStack(spacing: 8) {
+                        TextField("/abs/path/to/binary", text: $executableOverride).piplyField()
+                        Button("Browse…") { pickFile { executableOverride = $0 } }
+                            .buttonStyle(PiplyButtonStyle(role: .secondary, compact: true))
+                    }
+                }
+                Toggle("Auto-start when Piply launches", isOn: $autoStart)
+                    .toggleStyle(PiplyToggleStyle(showsLabel: true, compact: true))
+                    .padding(.top, 2)
             }
-            labeledField("Plugin") {
-                PiplySelectMenu(
-                    title: "Plugin",
-                    options: plugins.map { ($0.manifest.id, $0.manifest.name) },
-                    selection: $pluginId
-                )
+            .padding(16)
+            .preferenceSurface(cornerRadius: 16)
+
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    labeledField("SOCKS5 Endpoint") {
+                        TextField("127.0.0.1:10801", text: $socksEndpoint).piplyField()
+                    }
+                    labeledField("Metrics Endpoint (Optional)") {
+                        TextField("127.0.0.1:19301", text: $metricsEndpoint).piplyField()
+                    }
+                }
+                labeledField("Control Endpoint (Optional)") {
+                    TextField("127.0.0.1:19401 or unix:/path", text: $controlEndpoint).piplyField()
+                }
+                labeledField("Bind Policy") {
+                    PiplySegmentedPicker(
+                        options: [
+                            (BindPolicy.loopbackOnly, "Loopback Only"),
+                            (BindPolicy.reviewedCustom, "Reviewed Custom")
+                        ],
+                        selection: $bindPolicy,
+                        minHeight: 30
+                    )
+                }
             }
-            labeledField("Config Source") {
-                PiplySelectMenu(
-                    title: "Config Source",
-                    options: allowedConfigModes.map { ($0, Self.modeLabel($0)) },
-                    selection: $configMode
-                )
-            }
-            configSourceInputs
-            endpointInputs
-            Toggle("Auto-start when Piply launches", isOn: $autoStart)
-                .toggleStyle(PiplyToggleStyle(showsLabel: true))
-            labeledField("Executable Override (Optional)") {
-                TextField("/abs/path/to/binary", text: $executableOverride).piplyField()
-            }
+            .padding(16)
+            .preferenceSurface(cornerRadius: 16)
         }
     }
 
     @ViewBuilder
     private var configSourceInputs: some View {
         if configMode == "externalConfig" {
-            labeledField("Config File Path") {
-                TextField("/abs/path/to/config.toml", text: $externalPath).piplyField()
+            labeledField("External Private Config (0400 / 0600)") {
+                HStack(spacing: 8) {
+                    TextField("/Users/.../.config/yamabiko/node.toml", text: $externalPath).piplyField()
+                    Button("Browse…") { pickFile { externalPath = $0 } }
+                        .buttonStyle(PiplyButtonStyle(role: .secondary, compact: true))
+                }
             }
         } else if !editableVariables.isEmpty {
             ForEach(editableVariables, id: \.name) { variable in
@@ -180,38 +264,28 @@ struct InstanceEditorSheet: View {
         }
     }
 
-    private var endpointInputs: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            labeledField("SOCKS5 Endpoint") {
-                TextField("127.0.0.1:10801", text: $socksEndpoint).piplyField()
-            }
-            labeledField("Metrics Endpoint (Optional)") {
-                TextField("127.0.0.1:19301", text: $metricsEndpoint).piplyField()
-            }
-            labeledField("Control Endpoint (Optional)") {
-                TextField("127.0.0.1:19401 or unix:/path", text: $controlEndpoint).piplyField()
-            }
-            labeledField("Bind Policy") {
-                PiplySelectMenu(
-                    title: "Bind Policy",
-                    options: [
-                        (BindPolicy.loopbackOnly, "Loopback Only (Strict)"),
-                        (BindPolicy.reviewedCustom, "Reviewed Custom")
-                    ],
-                    selection: $bindPolicy
-                )
-            }
+    private func pickFile(onSelect: @escaping (String) -> Void) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.showsHiddenFiles = true
+        if panel.runModal() == .OK, let path = panel.url?.path {
+            onSelect(path)
         }
     }
 
     private func labeledField<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(label).font(PiplyTheme.micro).foregroundStyle(PiplyTheme.muted)
+        VStack(alignment: .leading, spacing: 5) {
+            Text(label).font(PiplyTheme.micro).foregroundStyle(PiplyTheme.detail)
             content()
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
+}
 
-    private func submit() {
+private extension InstanceEditorSheet {
+    func submit() {
         validationError = nil
         do {
             let def = try buildValidatedDefinition()
@@ -272,23 +346,18 @@ struct InstanceEditorSheet: View {
             }
             return .externalConfig(ExternalConfigSource(path: path))
         case "none":
-            let cleaned = try validatedUserVariables()
-            return .none(arguments: cleaned)
+            return .none(arguments: try validatedUserVariables())
         default:
-            let cleaned = try validatedUserVariables()
-            return .template(TemplateConfigSource(variables: cleaned))
+            return .template(TemplateConfigSource(variables: try validatedUserVariables()))
         }
     }
 
     private func validatedUserVariables() throws -> [String: String] {
         let initialVariables: [String: String]
         switch existing?.configSource {
-        case let .some(.template(tpl)):
-            initialVariables = tpl.variables
-        case let .some(.none(args)):
-            initialVariables = args
-        default:
-            initialVariables = [:]
+        case let .some(.template(tpl)): initialVariables = tpl.variables
+        case let .some(.none(args)): initialVariables = args
+        default: initialVariables = [:]
         }
         return try TemplateRenderer.mergeAndValidateEditorVariables(
             definitions: editableVariables,
@@ -300,9 +369,9 @@ struct InstanceEditorSheet: View {
 
     private static func modeLabel(_ mode: String) -> String {
         switch mode {
-        case "externalConfig": return "External Private File (0400/0600)"
-        case "template": return "Rendered Plugin Template"
-        case "none": return "CLI Arguments Only"
+        case "externalConfig": return "External File (0400/0600)"
+        case "template": return "Plugin Template"
+        case "none": return "CLI Arguments"
         default: return mode
         }
     }

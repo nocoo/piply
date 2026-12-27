@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import PiplyCore
 
@@ -64,15 +65,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 menuBar?.updateStatus(runningCount: running, critical: critical, warning: warning)
             }
             vm.refreshStaticState()
-
-            autoStartGroup.enter()
-            let group = autoStartGroup
-            DispatchQueue.global(qos: .utility).async {
-                defer { group.leave() }
-                sup.startAutoStartInstances()
-            }
+            scheduleAutoStart(supervisor: sup)
         } catch {
             NSApp.terminate(nil)
+        }
+    }
+
+    private func scheduleAutoStart(supervisor sup: InstanceSupervisor) {
+        autoStartGroup.enter()
+        let group = autoStartGroup
+        DispatchQueue.global(qos: .utility).async {
+            defer {
+                malloc_zone_pressure_relief(nil, 0)
+                group.leave()
+            }
+            autoreleasepool {
+                sup.startAutoStartInstances()
+            }
         }
     }
 
@@ -86,14 +95,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         viewModel vm: PiplyViewModel
     ) throws -> ControlSocketServer {
         try ControlSocketServer(socketURL: paths.socketURL) { [weak vm] req in
-            let res = CLIRouter.execute(
-                arguments: [req.command] + req.arguments,
-                environment: ProcessInfo.processInfo.environment,
-                isOwnerServer: true,
-                ownerContext: ownerContext
-            )
-            Task { @MainActor in
-                vm?.scheduleCoalescedStaticRefresh()
+            let res = autoreleasepool {
+                CLIRouter.execute(
+                    arguments: [req.command] + req.arguments,
+                    environment: ProcessInfo.processInfo.environment,
+                    isOwnerServer: true,
+                    ownerContext: ownerContext
+                )
+            }
+            if CLICommandClassifier.isMutatingRPC(command: req.command, arguments: req.arguments) {
+                Task { @MainActor in
+                    vm?.scheduleCoalescedStaticRefresh()
+                }
             }
             return ControlRPCResponse(
                 requestId: req.requestId,

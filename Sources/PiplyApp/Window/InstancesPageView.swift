@@ -14,10 +14,45 @@ struct InstancesPageView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            listColumn
-            Divider()
-            detailColumn
+        VStack(alignment: .leading, spacing: 18) {
+            PageHeader("Instances") {
+                if !viewModel.snapshots.isEmpty {
+                    let hasRunning = viewModel.runningCount > 0
+                    Button(hasRunning ? "Stop All" : "Start All") {
+                        if hasRunning { viewModel.stopAll() } else { viewModel.startAll() }
+                    }
+                    .buttonStyle(PiplyButtonStyle(role: .secondary, compact: true))
+                }
+                Button {
+                    editingInstance = nil
+                    editingRevision = nil
+                    showEditor = true
+                } label: {
+                    Label("Add Instance", systemImage: "plus")
+                }
+                .buttonStyle(PiplyButtonStyle(role: .primary, compact: true))
+                .disabled(viewModel.plugins.isEmpty)
+                ToolbarAction(
+                    title: "Refresh Instances",
+                    symbol: "arrow.clockwise",
+                    feedback: { ToolbarFeedback(symbol: "arrow.clockwise", color: PiplyTheme.success, spins: true) },
+                    action: { viewModel.refreshPassiveTelemetry() }
+                )
+            }
+            .padding(.horizontal, 30)
+            .padding(.top, 52)
+
+            if viewModel.snapshots.isEmpty {
+                emptyWorkspace
+            } else {
+                HStack(alignment: .top, spacing: 18) {
+                    listColumn
+                    detailColumn
+                }
+                .padding(.horizontal, 30)
+                .padding(.bottom, 26)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
         }
         .onAppear(perform: consumePendingIntents)
         .onChange(of: viewModel.pendingAddInstanceEditor) { _, _ in consumePendingIntents() }
@@ -29,9 +64,7 @@ struct InstancesPageView: View {
                 onSave: { def, isNew, done in
                     viewModel.saveInstance(def, isNew: isNew, expectedRevision: editingRevision) { result in
                         done(result)
-                        if case .success = result {
-                            showEditor = false
-                        }
+                        if case .success = result { showEditor = false }
                     }
                 },
                 onCancel: { showEditor = false }
@@ -92,7 +125,77 @@ struct InstancesPageView: View {
         }
     }
 
-    private func consumePendingIntents() {
+    private var emptyWorkspace: some View {
+        VStack(spacing: 14) {
+            PiplyEmptyState(
+                symbol: "point.3.connected.trianglepath.dotted",
+                title: viewModel.plugins.isEmpty ? "No Plugins Discovered" : "No SOCKS5 Instances Yet",
+                description: viewModel.plugins.isEmpty
+                    ? "Check bundled or user plugin manifests in the Plugins tab."
+                    : "Create a local yamabiko or SSH SOCKS5 endpoint to supervise and monitor it here.",
+                minHeight: 220
+            )
+            Button {
+                editingInstance = nil
+                editingRevision = nil
+                showEditor = true
+            } label: {
+                Label("Add First Instance", systemImage: "plus")
+            }
+            .buttonStyle(PiplyButtonStyle(role: .primary))
+            .disabled(viewModel.plugins.isEmpty)
+        }
+        .padding(.horizontal, 30)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var listColumn: some View {
+        ScrollView {
+            LazyVStack(spacing: 8) {
+                ForEach(viewModel.snapshots, id: \.instance.id) { snap in
+                    InstanceSelectorCard(
+                        snapshot: snap,
+                        telemetry: viewModel.telemetryByInstance[snap.instance.id],
+                        selected: snap.instance.id == selectedSnapshot?.instance.id
+                    ) {
+                        viewModel.selectedInstanceId = snap.instance.id
+                        viewModel.loadLogs(snap.instance.id)
+                    }
+                }
+            }
+            .padding(.vertical, 2)
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(width: 244)
+    }
+
+    @ViewBuilder
+    private var detailColumn: some View {
+        if let snap = selectedSnapshot {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    instanceHeroCard(for: snap)
+                    InstanceHealthGroup(
+                        snapshot: snap,
+                        telemetry: viewModel.telemetryByInstance[snap.instance.id],
+                        probeReport: viewModel.probeReports[snap.instance.id]
+                    ) { viewModel.probeInstance(snap.instance.id) }
+                    dynamicCapabilityGroup(for: snap)
+                    InstanceLogsGroup(
+                        logPath: viewModel.paths.logFileURL(for: snap.instance.id).path,
+                        tail: viewModel.logsByInstance[snap.instance.id]
+                    ) { viewModel.loadLogs(snap.instance.id) }
+                }
+                .padding(.bottom, 12)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(maxWidth: .infinity)
+        }
+    }
+}
+
+private extension InstancesPageView {
+    func consumePendingIntents() {
         if viewModel.pendingAddInstanceEditor {
             viewModel.pendingAddInstanceEditor = false
             if !viewModel.plugins.isEmpty {
@@ -108,221 +211,178 @@ struct InstancesPageView: View {
         }
     }
 
-    private func flowCutConfirmationMessage(_ plan: FlowCutPlan) -> String {
+    func flowCutConfirmationMessage(_ plan: FlowCutPlan) -> String {
         let preview = plan.matchedRows.prefix(5).map { "\($0.name) (\($0.matchKind))" }.joined(separator: ", ")
         let previewPart = preview.isEmpty ? "No currently listed active matches." : "Matches: \(preview)"
         return "Pattern '\(plan.pattern)': \(plan.exactMatchCount) exact, \(plan.suffixMatchCount) suffix. "
             + "\(plan.scopeDescription) \(previewPart)"
     }
 
-    private var listColumn: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text("Instances").font(PiplyTheme.title)
-                Spacer()
-                Button("Add") {
-                    editingInstance = nil
-                    editingRevision = nil
-                    showEditor = true
-                }
-                .buttonStyle(PiplyButtonStyle(role: .primary, compact: true))
-                .disabled(viewModel.plugins.isEmpty)
-            }
-            .padding(.horizontal, 14)
-            .padding(.top, 18)
-
-            ScrollView {
-                LazyVStack(spacing: 6) {
-                    ForEach(viewModel.snapshots, id: \.instance.id) { snap in
-                        instanceRow(snap)
-                    }
-                }
-                .padding(.horizontal, 10)
-            }
+    func instanceHeroCard(for snap: InstanceRuntimeSnapshot) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            heroTitleBlock(for: snap)
+            heroActionRow(for: snap)
         }
-        .frame(width: 240)
+        .padding(20)
+        .preferenceSurface()
     }
 
-    private func instanceRow(_ snap: InstanceRuntimeSnapshot) -> some View {
-        let selected = snap.instance.id == selectedSnapshot?.instance.id
-        return Button {
-            viewModel.selectedInstanceId = snap.instance.id
-            viewModel.loadLogs(snap.instance.id)
-        } label: {
+    func heroTitleBlock(for snap: InstanceRuntimeSnapshot) -> some View {
+        let isRunning = snap.observedState == .running
+        let copied = viewModel.copiedInstanceId == snap.instance.id
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                Text(snap.instance.name).font(.system(size: 21, weight: .bold))
+                PiplyStatusPill(
+                    text: snap.observedState.rawValue.capitalized,
+                    tint: isRunning ? PiplyTheme.success : PiplyTheme.detail
+                )
+                if let sig = snap.logSignal {
+                    PiplyStatusPill(
+                        text: sig.badge,
+                        tint: sig.severity == .ok ? PiplyTheme.success : PiplyTheme.caution
+                    )
+                }
+            }
             HStack(spacing: 8) {
-                Circle()
-                    .fill(snap.observedState == .running ? PiplyTheme.success : PiplyTheme.muted)
-                    .frame(width: 8, height: 8)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(snap.instance.name).font(PiplyTheme.label).lineLimit(1)
-                    Text(snap.instance.socksEndpoint.displayString)
-                        .font(PiplyTheme.mono)
-                        .foregroundStyle(PiplyTheme.muted)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                Button { viewModel.copySocksEndpoint(snap.instance) } label: {
+                    HStack(spacing: 5) {
+                        Text("socks5://\(snap.instance.socksEndpoint.displayString)").font(PiplyTheme.mono)
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 10.5, weight: .semibold))
+                    }
+                    .foregroundStyle(copied ? PiplyTheme.success : PiplyTheme.accent)
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
+                    .background(PiplyTheme.accent.opacity(0.11), in: Capsule())
                 }
-                Spacer()
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .background(
-                selected ? PiplyTheme.surface : Color.clear,
-                in: .rect(cornerRadius: PiplyTheme.rowRadius, style: .continuous)
-            )
-        }
-        .buttonStyle(.plain)
-    }
-
-    @ViewBuilder
-    private var detailColumn: some View {
-        if let snap = selectedSnapshot {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    headerControls(for: snap)
-                    probeSection(for: snap)
-                    dynamicCapabilitySection(for: snap)
-                    logsSection(for: snap)
+                .buttonStyle(PressFeedback())
+                Text("\(snap.instance.pluginId) · \(snap.instance.bindPolicy.rawValue)")
+                    .font(PiplyTheme.caption)
+                    .foregroundStyle(PiplyTheme.detail)
+                if let pid = snap.pid {
+                    Text("PID \(pid)").font(PiplyTheme.mono).foregroundStyle(PiplyTheme.muted)
                 }
-                .padding(20)
             }
-        } else {
-            VStack(spacing: 10) {
-                Text(viewModel.plugins.isEmpty ? "No plugins discovered" : "Select or create a SOCKS5 instance")
-                    .font(PiplyTheme.heading)
-                Button("Add Instance") {
-                    editingInstance = nil
-                    editingRevision = nil
-                    showEditor = true
-                }
-                .buttonStyle(PiplyButtonStyle(role: .primary))
-                .disabled(viewModel.plugins.isEmpty)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    private func headerControls(for snap: InstanceRuntimeSnapshot) -> some View {
+    func heroActionRow(for snap: InstanceRuntimeSnapshot) -> some View {
         let isRunning = snap.observedState == .running
         let busy = viewModel.busyInstanceIds.contains(snap.instance.id)
-        return HStack(alignment: .center, spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(snap.instance.name).font(PiplyTheme.title)
-                let meta = "\(snap.instance.pluginId) · \(snap.instance.socksEndpoint.displayString)"
-                    + " · \(snap.observedState.rawValue)"
-                Text(meta)
-                    .font(PiplyTheme.mono)
-                    .foregroundStyle(PiplyTheme.muted)
-            }
-            Spacer()
-            Button(isRunning ? "Stop" : "Start") {
+        return HStack(spacing: 8) {
+            Button {
                 if isRunning {
                     viewModel.stopInstance(snap.instance.id)
                 } else {
                     viewModel.startInstance(snap.instance.id)
                 }
+            } label: {
+                Label(isRunning ? "Stop" : "Start", systemImage: isRunning ? "stop.fill" : "play.fill")
             }
             .buttonStyle(PiplyButtonStyle(role: isRunning ? .caution : .primary, compact: true))
             .disabled(busy)
-            Button("Edit") {
+            if isRunning {
+                Button { viewModel.restartInstance(snap.instance.id) } label: {
+                    Label("Restart", systemImage: "arrow.clockwise")
+                }
+                .buttonStyle(PiplyButtonStyle(role: .secondary, compact: true))
+                .disabled(busy)
+            }
+            Button {
                 editingInstance = snap.instance
                 editingRevision = viewModel.instancesRevision
                 showEditor = true
+            } label: {
+                Label("Edit", systemImage: "slider.horizontal.3")
             }
             .buttonStyle(PiplyButtonStyle(role: .secondary, compact: true))
             .disabled(busy)
+            Spacer()
             Button("Remove") { pendingRemoveInstanceId = snap.instance.id }
                 .buttonStyle(PiplyButtonStyle(role: .destructive, compact: true))
                 .disabled(busy)
         }
     }
 
-    private func probeSection(for snap: InstanceRuntimeSnapshot) -> some View {
-        PreferenceGroup(title: "5-Stage SOCKS5 Verification") {
-            PreferenceRow(title: "Endpoint Probe", subtitle: snap.instance.socksEndpoint.displayString) {
-                Button("Run Probe") { viewModel.probeInstance(snap.instance.id) }
-                    .buttonStyle(PiplyButtonStyle(role: .secondary, compact: true))
-            }
-            if let rep = viewModel.probeReports[snap.instance.id] {
-                Divider().opacity(0.4)
-                HStack(spacing: 8) {
-                    stageBadge("Own", rep.listenerOwnership.status)
-                    stageBadge("Greet", rep.greeting.status)
-                    stageBadge("Subneg", rep.subnegotiation.status)
-                    stageBadge("Connect", rep.connect.status)
-                    stageBadge("Echo", rep.roundTrip.status)
-                    Spacer()
+    @ViewBuilder
+    func dynamicCapabilityGroup(for snap: InstanceRuntimeSnapshot) -> some View {
+        let caps = viewModel.capabilitiesByInstance[snap.instance.id] ?? []
+        let telemetry = viewModel.telemetryByInstance[snap.instance.id]
+        let activeCaps = caps.filter(\.supported)
+        if !caps.isEmpty {
+            PreferenceGroup("Plugin Capabilities") {
+                PreferenceRow(
+                    title: "Active Operations",
+                    detail: activeCaps.isEmpty
+                        ? "L1 process supervision only (no L2 endpoints configured)"
+                        : activeCaps.map(\.operationId).joined(separator: " · "),
+                    symbol: "puzzlepiece.extension"
+                ) {
+                    PiplyStatusPill(
+                        text: "\(activeCaps.count)/\(caps.count) active",
+                        tint: activeCaps.isEmpty ? PiplyTheme.detail : PiplyTheme.accent
+                    )
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                capabilityControlRows(for: snap, caps: caps, telemetry: telemetry)
             }
         }
-    }
-}
-
-private extension InstancesPageView {
-    func stageBadge(_ label: String, _ status: SOCKS5StageStatus) -> some View {
-        let tint: Color = switch status {
-        case .ok: PiplyTheme.success
-        case .authRequired: PiplyTheme.caution
-        case .failed: PiplyTheme.danger
-        case .skipped: PiplyTheme.muted
-        }
-        return Text("\(label): \(status.rawValue)")
-            .font(PiplyTheme.micro)
-            .foregroundStyle(tint)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(PiplyTheme.inset, in: Capsule())
     }
 
     @ViewBuilder
-    func dynamicCapabilitySection(for snap: InstanceRuntimeSnapshot) -> some View {
-        let caps = viewModel.capabilitiesByInstance[snap.instance.id] ?? []
-        let telemetry = viewModel.telemetryByInstance[snap.instance.id]
-        if !caps.isEmpty {
-            PreferenceGroup(title: "Plugin Capabilities & Safe Schema") {
-                if let exits = telemetry?.exits, !exits.isEmpty,
-                   caps.contains(where: { $0.operationId == "exits.select" && $0.supported }) {
-                    PreferenceRow(title: "Active Exit", subtitle: telemetry?.activeExit ?? "-") {
-                        PiplySelectMenu(
-                            title: "Active Exit",
-                            options: exits.map { ($0, $0) },
-                            selection: Binding(
-                                get: { telemetry?.activeExit ?? exits[0] },
-                                set: { viewModel.requestExitSwitch(instanceId: snap.instance.id, exitName: $0) }
-                            ),
-                            compact: true
-                        )
-                        .frame(width: 150)
-                    }
-                    Divider().opacity(0.4)
-                }
-                if let cutCap = caps.first(where: { $0.operationId == "flows.cutByName" && $0.supported }) {
-                    cutFlowsRow(for: snap, capability: cutCap)
-                    Divider().opacity(0.4)
-                }
-                if let flowErr = viewModel.flowsErrorByInstance[snap.instance.id] {
-                    PreferenceRow(title: "Flows Status", subtitle: flowErr) { EmptyView() }
-                    Divider().opacity(0.4)
-                }
-                if let schema = telemetry?.metrics?.schemaSummary, !schema.isEmpty {
-                    PreferenceRow(
-                        title: "Safe Unknown Fields",
-                        subtitle: schema.map { "\($0.path): \($0.valueType)" }.joined(separator: ", ")
-                    ) {
-                        Text("\(schema.count)").font(PiplyTheme.mono).foregroundStyle(PiplyTheme.muted)
-                    }
-                }
+    func capabilityControlRows(
+        for snap: InstanceRuntimeSnapshot,
+        caps: [CapabilityAvailability],
+        telemetry: InstanceTelemetryState?
+    ) -> some View {
+        if let exits = telemetry?.exits, !exits.isEmpty,
+           caps.contains(where: { $0.operationId == "exits.select" && $0.supported }) {
+            Divider()
+            PreferenceRow(
+                title: "Active Exit",
+                detail: telemetry?.activeExit ?? "-",
+                symbol: "arrow.triangle.branch"
+            ) {
+                PiplySelectMenu(
+                    title: "Active Exit",
+                    options: exits.map { ($0, $0) },
+                    selection: Binding(
+                        get: { telemetry?.activeExit ?? exits[0] },
+                        set: { viewModel.requestExitSwitch(instanceId: snap.instance.id, exitName: $0) }
+                    ),
+                    compact: true,
+                    width: 170
+                )
+            }
+        }
+        if let cutCap = caps.first(where: { $0.operationId == "flows.cutByName" && $0.supported }) {
+            Divider()
+            cutFlowsRow(for: snap, capability: cutCap)
+        }
+        if let flowErr = viewModel.flowsErrorByInstance[snap.instance.id] {
+            Divider()
+            PreferenceRow(title: "Flows Status", detail: flowErr, symbol: "exclamationmark.circle") {
+                EmptyView()
+            }
+        }
+        if let schema = telemetry?.metrics?.schemaSummary, !schema.isEmpty {
+            Divider()
+            PreferenceRow(
+                title: "Observed Unknown Fields",
+                detail: schema.map { "\($0.path): \($0.valueType)" }.joined(separator: ", "),
+                symbol: "doc.badge.gearshape"
+            ) {
+                PiplyStatusPill(text: "\(schema.count) fields", tint: PiplyTheme.detail)
             }
         }
     }
 
     func cutFlowsRow(for snap: InstanceRuntimeSnapshot, capability: CapabilityAvailability) -> some View {
         let scope = capability.matchScopeDescription ?? "Matches exact host and dot-prefixed suffixes."
-        return PreferenceRow(title: "Cut Flows by Name", subtitle: scope) {
-            HStack(spacing: 6) {
+        return PreferenceRow(title: "Cut Flows by Name", detail: scope, symbol: "scissors") {
+            HStack(spacing: 8) {
                 TextField("host or suffix", text: $cutPattern)
-                    .piplyField(height: 28)
+                    .piplyField(height: 34)
                     .frame(width: 150)
                 Button("Cut") {
                     let pat = cutPattern.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -330,27 +390,6 @@ private extension InstancesPageView {
                     viewModel.requestFlowCut(instanceId: snap.instance.id, pattern: pat)
                 }
                 .buttonStyle(PiplyButtonStyle(role: .caution, compact: true))
-            }
-        }
-    }
-
-    func logsSection(for snap: InstanceRuntimeSnapshot) -> some View {
-        PreferenceGroup(title: "Redacted Bounded Logs") {
-            PreferenceRow(title: "Single Log Sink", subtitle: viewModel.paths.logFileURL(for: snap.instance.id).path) {
-                Button("Reload Logs") { viewModel.loadLogs(snap.instance.id) }
-                    .buttonStyle(PiplyButtonStyle(role: .secondary, compact: true))
-            }
-            if let tail = viewModel.logsByInstance[snap.instance.id], !tail.lines.isEmpty {
-                ScrollView {
-                    Text(tail.lines.joined(separator: "\n"))
-                        .font(PiplyTheme.mono)
-                        .foregroundStyle(.white.opacity(0.9))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                        .textSelection(.enabled)
-                }
-                .frame(height: 150)
-                .background(PiplyTheme.console)
             }
         }
     }

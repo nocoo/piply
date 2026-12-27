@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import Observation
 import PiplyCore
@@ -26,7 +27,11 @@ struct InstanceTelemetryState: Equatable {
     var status: CapabilityInvocationResult?
 
     var rttMs: Double? { metrics?.projected["rttMs"].flatMap { $0.double(at: []) } }
+    var minRttMs: Double? { metrics?.projected["minRttMs"].flatMap { $0.double(at: []) } }
     var lossPct: Double? { metrics?.projected["lossPct"].flatMap { $0.double(at: []) } }
+    var bytesUp: Int? { metrics?.projected["bytesUp"].flatMap { $0.int(at: []) } }
+    var bytesDown: Int? { metrics?.projected["bytesDown"].flatMap { $0.int(at: []) } }
+    var secured: Bool? { metrics?.projected["secured"].flatMap { $0.bool(at: []) } }
     var activeExit: String? { status?.projected["activeExit"].flatMap { $0.string(at: []) } }
     var exits: [String] { status?.projected["exits"].flatMap { $0.stringArray(at: []) } ?? [] }
 }
@@ -207,6 +212,7 @@ final class PiplyViewModel {
     }
 
     func refreshStaticState() {
+        let includeDetails = isUIVisible
         let deps = StaticCollectDeps(
             configStore: configStore,
             instanceStore: instanceStore,
@@ -217,9 +223,11 @@ final class PiplyViewModel {
             paths: paths
         )
         runOnWorkQueue { [weak self] in
-            let payload = Self.collectStaticState(deps: deps)
+            let payload = autoreleasepool {
+                Self.collectStaticState(deps: deps, includeDetails: includeDetails)
+            }
             Task { @MainActor in
-                self?.applyStaticPayload(payload)
+                self?.applyStaticPayload(payload, includeDetails: includeDetails)
             }
         }
     }
@@ -287,28 +295,34 @@ final class PiplyViewModel {
             flowsByInstance.removeAll()
             flowsErrorByInstance.removeAll()
             logsByInstance.removeAll()
+            probeReports.removeAll()
             pluginDoctorByPlugin.removeAll()
             pendingExitSwitchPlan = nil
             pendingFlowCutPlan = nil
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.3) {
+                malloc_zone_pressure_relief(nil, 0)
+            }
         }
     }
 }
 
 private extension PiplyViewModel {
-    func applyStaticPayload(_ payload: StaticRefreshPayload) {
+    func applyStaticPayload(_ payload: StaticRefreshPayload, includeDetails: Bool) {
         config = payload.config
         if let cfgErr = payload.configError { errorNotice = cfgErr }
         plugins = payload.plugins
         pluginDiagnostics = payload.pluginDiagnostics
         instancesRevision = payload.instancesRevision
         snapshots = payload.snapshots
-        capabilitiesByInstance = payload.capabilities
-        envDiagnostics = payload.envDiagnostics
+        if includeDetails {
+            capabilitiesByInstance = payload.capabilities
+            envDiagnostics = payload.envDiagnostics
+            loginStatus = LoginItemService.shared.currentStatus()
+            cliSymlinkState = LoginItemService.installedCLISymlinkState()
+        }
         if selectedInstanceId == nil || !snapshots.contains(where: { $0.instance.id == selectedInstanceId }) {
             selectedInstanceId = snapshots.first?.instance.id
         }
-        loginStatus = LoginItemService.shared.currentStatus()
-        cliSymlinkState = LoginItemService.installedCLISymlinkState()
         notifyMenuBarSummary()
     }
 
@@ -367,7 +381,10 @@ private extension PiplyViewModel {
         onStatusSummaryChanged?(runningCount, hasConflict, hasWarning)
     }
 
-    nonisolated static func collectStaticState(deps: StaticCollectDeps) -> StaticRefreshPayload {
+    nonisolated static func collectStaticState(
+        deps: StaticCollectDeps,
+        includeDetails: Bool
+    ) -> StaticRefreshPayload {
         var configError: String?
         let cfg: PiplyConfig
         do {
@@ -384,21 +401,26 @@ private extension PiplyViewModel {
         let defs = regFile.instances
         let snaps = defs.map { deps.supervisor.snapshot(instance: $0, plugin: pluginsById[$0.pluginId]) }
         var capMap: [String: [CapabilityAvailability]] = [:]
-        for snap in snaps {
-            guard let plugin = pluginsById[snap.instance.pluginId] else { continue }
-            let pinned = try? deps.supervisor.readPidState(instanceId: snap.instance.id)
-            let verified = Self.verifiedIdentity(
-                supervisor: deps.supervisor,
-                inspector: deps.inspector,
-                id: snap.instance.id
-            )
-            capMap[snap.instance.id] = deps.engine.availableCapabilities(
-                plugin: plugin,
-                instance: snap.instance,
-                hasVerifiedIdentity: verified != nil,
-                pinnedState: pinned
-            )
+        if includeDetails {
+            for snap in snaps {
+                guard let plugin = pluginsById[snap.instance.pluginId] else { continue }
+                let pinned = try? deps.supervisor.readPidState(instanceId: snap.instance.id)
+                let verified = Self.verifiedIdentity(
+                    supervisor: deps.supervisor,
+                    inspector: deps.inspector,
+                    id: snap.instance.id
+                )
+                capMap[snap.instance.id] = deps.engine.availableCapabilities(
+                    plugin: plugin,
+                    instance: snap.instance,
+                    hasVerifiedIdentity: verified != nil,
+                    pinnedState: pinned
+                )
+            }
         }
+        let envDiag = includeDetails
+            ? EnvironmentDiagnosticsSnapshot.inspect(paths: deps.paths, knownOnlineOwner: true)
+            : EnvironmentDiagnosticsSnapshot.placeholder(paths: deps.paths)
         return StaticRefreshPayload(
             config: cfg,
             configError: configError,
@@ -407,7 +429,7 @@ private extension PiplyViewModel {
             instancesRevision: regFile.revision,
             snapshots: snaps,
             capabilities: capMap,
-            envDiagnostics: EnvironmentDiagnosticsSnapshot.inspect(paths: deps.paths)
+            envDiagnostics: envDiag
         )
     }
 

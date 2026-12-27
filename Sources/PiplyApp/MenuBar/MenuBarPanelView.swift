@@ -11,75 +11,160 @@ struct MenuBarPanelView: View {
     let onRequestExternalConfirm: @MainActor () -> Void
     let onQuit: () -> Void
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var presented = false
+
+    private var summarySubtitle: String {
+        let total = viewModel.snapshots.count
+        guard total > 0 else { return "No endpoints configured" }
+        let running = viewModel.runningCount
+        if running == total { return "All \(total) endpoints running" }
+        if running == 0 { return "\(total) endpoints idle" }
+        return "\(running) of \(total) running"
+    }
 
     var body: some View {
-        VStack(spacing: 0) {
-            headerBar
-            Divider().opacity(0.45)
-            instanceList
-            if let notice = viewModel.errorNotice {
-                Text(notice)
-                    .font(PiplyTheme.caption)
-                    .foregroundStyle(PiplyTheme.danger)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            Divider().opacity(0.45)
-            footerBar
+        ViewThatFits(in: .vertical) {
+            panelContent.fixedSize(horizontal: false, vertical: true)
+            ScrollView { panelContent }
         }
         .frame(width: Self.width)
         .background {
             if reduceTransparency {
-                RoundedRectangle(cornerRadius: PiplyTheme.panelRadius, style: .continuous)
-                    .fill(PiplyTheme.canvas)
+                PiplyTheme.canvas
             } else {
-                WindowMaterial(material: .popover, radius: PiplyTheme.panelRadius, alwaysActive: true)
+                WindowMaterial(material: .underWindowBackground, radius: PiplyTheme.panelRadius, alwaysActive: true)
+                PiplyTheme.canvas.opacity(0.46)
             }
         }
-        .clipShape(.rect(cornerRadius: PiplyTheme.panelRadius, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: PiplyTheme.panelRadius, style: .continuous)
-                .strokeBorder(PiplyTheme.edge, lineWidth: 0.8)
+                .strokeBorder(PiplyTheme.edge.opacity(0.8), lineWidth: 0.8)
         }
+        .clipShape(.rect(cornerRadius: PiplyTheme.panelRadius, style: .continuous))
+        .tint(PiplyTheme.accent)
+        .scaleEffect(presented || reduceMotion ? 1 : 0.97, anchor: .topTrailing)
+        .opacity(presented || reduceMotion ? 1 : 0)
+        .onAppear {
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.16)) { presented = true }
+        }
+    }
+
+    private var panelContent: some View {
+        VStack(spacing: 12) {
+            headerBar
+            heroSummaryBanner
+            if let notice = viewModel.errorNotice {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(PiplyTheme.danger)
+                    Text(notice)
+                        .font(PiplyTheme.caption)
+                        .foregroundStyle(PiplyTheme.danger)
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(PiplyTheme.danger.opacity(0.1), in: .rect(cornerRadius: 12, style: .continuous))
+            }
+            instanceSection
+            Divider().opacity(0.45)
+            footerBar
+        }
+        .padding(14)
+        .padding(.bottom, 2)
     }
 
     private var headerBar: some View {
         HStack(spacing: 10) {
             PiplyBrandLogoView(size: 28)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Piply").font(PiplyTheme.heading)
-                Text("\(viewModel.runningCount) of \(viewModel.snapshots.count) running")
-                    .font(PiplyTheme.micro)
-                    .foregroundStyle(PiplyTheme.muted)
-            }
-            Spacer(minLength: 6)
-            ToolbarAction(title: "Add Instance", symbol: "plus", action: onAddInstance)
-            ToolbarAction(title: "Refresh", symbol: "arrow.clockwise") {
-                viewModel.refreshPassiveTelemetry()
-            }
-            ToolbarAction(title: "Workspace", symbol: "macwindow") {
-                onOpenWorkspace(.instances)
+            Text("Piply").font(.system(size: 18, weight: .bold))
+            Text(summarySubtitle)
+                .font(PiplyTheme.caption)
+                .foregroundStyle(PiplyTheme.detail)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            HStack(spacing: 8) {
+                ToolbarAction(title: "Add Instance", symbol: "plus", action: onAddInstance)
+                ToolbarAction(
+                    title: "Refresh Status",
+                    symbol: "arrow.clockwise",
+                    feedback: { ToolbarFeedback(symbol: "arrow.clockwise", color: PiplyTheme.success, spins: true) },
+                    action: { viewModel.refreshPassiveTelemetry() }
+                )
+                ToolbarAction(title: "Open Workspace", symbol: "macwindow") {
+                    onOpenWorkspace(.instances)
+                }
+                .keyboardShortcut(",")
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 4)
     }
 
-    private var instanceList: some View {
-        ScrollView {
-            LazyVStack(spacing: 8) {
-                if viewModel.snapshots.isEmpty {
-                    VStack(spacing: 8) {
-                        Text("No SOCKS5 instances configured")
-                            .font(PiplyTheme.label)
-                            .foregroundStyle(PiplyTheme.detail)
-                        Button("Add Instance", action: onAddInstance)
-                            .buttonStyle(PiplyButtonStyle(role: .primary, compact: true))
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 28)
-                } else {
+    private var heroSummaryBanner: some View {
+        let running = viewModel.runningCount
+        let total = viewModel.snapshots.count
+        let streamCount = viewModel.snapshots.filter { $0.logSignal?.severity == .ok }.count
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(running > 0 ? Color(red: 0.35, green: 0.87, blue: 0.72) : Color.white.opacity(0.5))
+                        .frame(width: 8, height: 8)
+                        .shadow(color: running > 0 ? .mint.opacity(0.65) : .clear, radius: 4, y: 1)
+                    Text(running > 0 ? "\(running) Active SOCKS5" : "All Endpoints Idle")
+                        .font(.system(size: 16.5, weight: .bold))
+                }
+                Text(
+                    total == 0
+                        ? "Add a plugin endpoint to begin"
+                        : "\(streamCount) stream-ready · Loopback local manager"
+                )
+                .font(PiplyTheme.caption)
+                .foregroundStyle(.white.opacity(0.84))
+                .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            if total > 0 {
+                Button {
+                    if running > 0 { viewModel.stopAll() } else { viewModel.startAll() }
+                } label: {
+                    Label(running > 0 ? "Stop All" : "Start All", systemImage: running > 0 ? "stop.fill" : "play.fill")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .padding(.horizontal, 14)
+                        .frame(height: 32)
+                        .background(.white.gradient, in: Capsule())
+                        .foregroundStyle(Color(red: 0.08, green: 0.14, blue: 0.34))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(PressFeedback())
+            }
+        }
+        .foregroundStyle(.white)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .background(PiplyTheme.heroGradient)
+        .clipShape(.rect(cornerRadius: 18, style: .continuous))
+        .shadow(color: PiplyTheme.action.opacity(0.18), radius: 10, y: 4)
+    }
+
+    @ViewBuilder
+    private var instanceSection: some View {
+        if viewModel.snapshots.isEmpty {
+            VStack(spacing: 10) {
+                PiplyEmptyState(
+                    symbol: "point.3.connected.trianglepath.dotted",
+                    title: "No SOCKS5 Instances",
+                    description: "Register a local yamabiko or SSH SOCKS5 endpoint to manage it here.",
+                    minHeight: 150
+                )
+                Button("Add Instance", action: onAddInstance)
+                    .buttonStyle(PiplyButtonStyle(role: .primary, compact: true))
+            }
+        } else {
+            ScrollView {
+                LazyVStack(spacing: 8) {
                     ForEach(viewModel.snapshots, id: \.instance.id) { snap in
                         MenuBarInstanceCard(
                             snapshot: snap,
@@ -97,9 +182,7 @@ struct MenuBarPanelView: View {
                             onCopy: { viewModel.copySocksEndpoint(snap.instance) },
                             onProbe: { viewModel.probeInstance(snap.instance.id) },
                             onRestart: { viewModel.restartInstance(snap.instance.id) },
-                            onOpenDetail: {
-                                onOpenLogs(snap.instance.id)
-                            },
+                            onOpenDetail: { onOpenLogs(snap.instance.id) },
                             onSwitchExit: { exitName in
                                 viewModel.requestExitSwitch(
                                     instanceId: snap.instance.id,
@@ -110,33 +193,30 @@ struct MenuBarPanelView: View {
                         )
                     }
                 }
+                .padding(.vertical, 2)
             }
-            .padding(12)
+            .frame(maxHeight: 370)
         }
-        .frame(maxHeight: 460)
     }
 
     private var footerBar: some View {
-        HStack(spacing: 8) {
-            Button(viewModel.runningCount > 0 ? "Stop All" : "Start All") {
-                if viewModel.runningCount > 0 {
-                    viewModel.stopAll()
-                } else {
-                    viewModel.startAll()
-                }
+        HStack(spacing: 12) {
+            Button { onOpenWorkspace(.settings) } label: {
+                Label("Preferences", systemImage: "gearshape")
             }
-            .buttonStyle(PiplyButtonStyle(role: .secondary, compact: true))
-            .disabled(viewModel.snapshots.isEmpty)
-
-            Spacer(minLength: 4)
-            Text("v\(PiplyVersion.current)")
-                .font(PiplyTheme.micro)
-                .foregroundStyle(PiplyTheme.muted)
-            Button("Quit", action: onQuit)
-                .buttonStyle(PiplyButtonStyle(role: .destructive, compact: true))
+            .foregroundStyle(PiplyTheme.accent)
+            .buttonStyle(PressFeedback())
+            Spacer()
+            PiplyVersionBadge(compact: true)
+            Button(action: onQuit) {
+                Label("Quit", systemImage: "power")
+            }
+            .foregroundStyle(PiplyTheme.accent)
+            .buttonStyle(PressFeedback())
+            .keyboardShortcut("q")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .font(PiplyTheme.label)
+        .padding(.horizontal, 6)
     }
 }
 
@@ -152,6 +232,7 @@ private struct MenuBarInstanceCard: View {
     let onRestart: () -> Void
     let onOpenDetail: () -> Void
     let onSwitchExit: (String) -> Void
+    @State private var hovered = false
 
     private var isRunning: Bool { snapshot.observedState == .running }
 
@@ -161,117 +242,121 @@ private struct MenuBarInstanceCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 9) {
             topRow
-            if isRunning || probeReport != nil {
-                detailRow
-            }
+            bottomRow
         }
-        .padding(11)
-        .background(PiplyTheme.surface, in: .rect(cornerRadius: PiplyTheme.cardRadius, style: .continuous))
-        .overlay {
+        .padding(.horizontal, 13)
+        .padding(.vertical, 11)
+        .background {
             RoundedRectangle(cornerRadius: PiplyTheme.cardRadius, style: .continuous)
-                .strokeBorder(PiplyTheme.edge, lineWidth: 0.7)
+                .fill(PiplyTheme.surface.opacity(hovered ? 0.9 : 0.74))
+                .overlay {
+                    RoundedRectangle(cornerRadius: PiplyTheme.cardRadius, style: .continuous)
+                        .strokeBorder(PiplyTheme.edge, lineWidth: 0.7)
+                }
         }
+        .onHover { hovered = $0 }
     }
 
     private var topRow: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 9) {
             Circle()
                 .fill(statusColor)
                 .frame(width: 8, height: 8)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(snapshot.instance.name)
-                        .font(PiplyTheme.label)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Text(snapshot.instance.pluginId)
-                        .font(PiplyTheme.micro)
-                        .foregroundStyle(PiplyTheme.muted)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 1.5)
-                        .background(PiplyTheme.inset, in: Capsule())
-                }
-                Button(action: onCopy) {
-                    HStack(spacing: 4) {
-                        Text(snapshot.instance.socksEndpoint.displayString)
-                            .font(PiplyTheme.mono)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                            .font(.system(size: 9.5))
-                    }
-                    .foregroundStyle(copied ? PiplyTheme.success : PiplyTheme.detail)
-                }
-                .buttonStyle(.plain)
-                .help("Copy socks5:// endpoint")
-            }
+                .shadow(color: isRunning ? statusColor.opacity(0.55) : .clear, radius: 3, y: 1)
+            Text(snapshot.instance.name)
+                .font(.system(size: 13.5, weight: .semibold))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Text(snapshot.instance.pluginId)
+                .font(PiplyTheme.micro)
+                .foregroundStyle(PiplyTheme.detail)
+                .padding(.horizontal, 7)
+                .frame(height: 20)
+                .background(PiplyTheme.inset.opacity(0.85), in: Capsule())
             Spacer(minLength: 4)
-            Toggle(
-                isOn: Binding(get: { isRunning }, set: { onToggle($0) })
-            ) {
+            Toggle(isOn: Binding(get: { isRunning }, set: { onToggle($0) })) {
                 Text(snapshot.instance.name)
             }
-            .toggleStyle(PiplyToggleStyle(showsLabel: false))
+            .toggleStyle(PiplyToggleStyle(showsLabel: false, compact: true))
+            .labelsHidden()
         }
     }
 
-    private var detailRow: some View {
+    private var bottomRow: some View {
         HStack(spacing: 6) {
-            if let signal = snapshot.logSignal {
-                Text(signal.badge)
-                    .font(PiplyTheme.micro)
-                    .foregroundStyle(signal.severity == .ok ? PiplyTheme.success : PiplyTheme.caution)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(PiplyTheme.inset, in: Capsule())
+            Button(action: onCopy) {
+                HStack(spacing: 4) {
+                    Text(snapshot.instance.socksEndpoint.displayString)
+                        .font(PiplyTheme.mono)
+                        .lineLimit(1)
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 9.5, weight: .semibold))
+                }
+                .foregroundStyle(copied ? PiplyTheme.success : PiplyTheme.detail)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
+                .background(PiplyTheme.inset.opacity(0.62), in: Capsule())
             }
-            if let rtt = telemetry?.rttMs {
+            .buttonStyle(PressFeedback())
+            .help("Copy socks5:// endpoint")
+
+            if let signal = snapshot.logSignal {
+                PiplyStatusPill(
+                    text: signal.badge,
+                    tint: signal.severity == .ok ? PiplyTheme.success : PiplyTheme.caution
+                )
+            }
+            if let rtt = telemetry?.rttMs, rtt > 0 {
                 Text("\(Int(rtt.rounded()))ms")
-                    .font(PiplyTheme.mono)
+                    .font(PiplyTheme.mono.monospacedDigit())
                     .foregroundStyle(PiplyTheme.detail)
             } else if let rep = probeReport {
-                Text(rep.isHealthy ? "SOCKS OK" : "SOCKS Fail")
-                    .font(PiplyTheme.micro)
-                    .foregroundStyle(rep.isHealthy ? PiplyTheme.success : PiplyTheme.danger)
+                PiplyStatusPill(
+                    text: rep.isHealthy ? "OK" : "Fail",
+                    tint: rep.isHealthy ? PiplyTheme.success : PiplyTheme.danger
+                )
             }
             Spacer(minLength: 4)
             if canSwitchExit, let exits = telemetry?.exits {
                 exitMenu(exits: exits)
             }
-            Button("Probe", action: onProbe)
-                .buttonStyle(PiplyButtonStyle(role: .secondary, compact: true, horizontalPadding: 8))
-            Button("Logs", action: onOpenDetail)
-                .buttonStyle(PiplyButtonStyle(role: .secondary, compact: true, horizontalPadding: 8))
+            iconMicroButton(symbol: "antenna.radiowaves.left.and.right", help: "Probe SOCKS5", action: onProbe)
+            iconMicroButton(symbol: "doc.text", help: "View Logs", action: onOpenDetail)
             if isRunning {
-                Button("↻", action: onRestart)
-                    .buttonStyle(PiplyButtonStyle(role: .secondary, compact: true, horizontalPadding: 7))
-                    .help("Restart")
+                iconMicroButton(symbol: "arrow.clockwise", help: "Restart Instance", action: onRestart)
             }
         }
+    }
+
+    private func iconMicroButton(symbol: String, help: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(PiplyTheme.detail)
+                .frame(width: 26, height: 26)
+                .background(PiplyTheme.inset.opacity(0.76), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(PressFeedback())
+        .help(help)
     }
 
     private func exitMenu(exits: [String]) -> some View {
         let active = telemetry?.activeExit ?? exits.first ?? ""
         return Menu {
             ForEach(exits, id: \.self) { name in
-                Button {
-                    onSwitchExit(name)
-                } label: {
-                    if name == active {
-                        Label(name, systemImage: "checkmark")
-                    } else {
-                        Text(name)
-                    }
+                Button { onSwitchExit(name) } label: {
+                    if name == active { Label(name, systemImage: "checkmark") } else { Text(name) }
                 }
             }
         } label: {
             Text(active)
                 .font(PiplyTheme.micro)
                 .lineLimit(1)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
+                .padding(.horizontal, 8)
+                .frame(height: 24)
                 .background(PiplyTheme.inset, in: Capsule())
         }
         .menuStyle(.borderlessButton)

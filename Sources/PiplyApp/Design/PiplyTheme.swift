@@ -1,42 +1,57 @@
 import AppKit
+import PiplyCore
 import SwiftUI
 
 enum PiplyTheme {
-    static let canvas = color(0xF3F6FA, 0x10141B)
-    static let surface = color(0xFFFFFF, 0x1C222D)
-    static let inset = color(0xE2E8F0, 0x26303E)
-    static let sidebar = color(0xDDE5EF, 0x141923)
-    static let console = color(0x131820, 0x0B0F16)
-    static let switchOff = color(0xC2CCD8, 0x454F61)
-    static let edge = color(0xFFFFFF, 0xFFFFFF, lightAlpha: 0.62, darkAlpha: 0.11)
-    static let detail = color(0x475569, 0xB3C0D1)
-    static let muted = color(0x64748B, 0x8291A6)
-    static let accent = color(0x0D7A74, 0x4DE0C6)
-    static let action = color(0x0C6E6A, 0x13807A)
-    static let success = color(0x077850, 0x4ADEA6)
-    static let caution = color(0x9A5207, 0xFFB85C)
-    static let danger = color(0xBE2440, 0xFF7E93)
+    static let canvas = color(0xF3F5FA, 0x14161F)
+    static let surface = color(0xFFFFFF, 0x242836)
+    static let inset = color(0xE2E7F3, 0x32374A)
+    static let sidebar = color(0xDFE7F7, 0x191D2C)
+    static let console = color(0x131722, 0x0C0F18)
+    static let switchOff = color(0xC5CCD9, 0x4A5168)
+    static let edge = color(0xFFFFFF, 0xFFFFFF, lightAlpha: 0.58, darkAlpha: 0.11)
+    static let detail = color(0x4E5970, 0xBAC3D6)
+    static let muted = color(0x6B768C, 0x8A95AC)
+    static let accent = color(0x364CD1, 0xA4B9FF)
+    static let accentNSColor = dynamicNSColor(0x364CD1, 0xA4B9FF)
+    static let violet = color(0x7940C5, 0xC7A4FF)
+    static let success = color(0x007456, 0x58DDB8)
+    static let caution = color(0x975006, 0xFFBD69)
+    static let danger = color(0xBF2945, 0xFF8598)
+    static let action = Color(red: 0.25, green: 0.33, blue: 0.88)
+    static let actionNSColor = NSColor(srgbRed: 0.25, green: 0.33, blue: 0.88, alpha: 1)
 
-    static let title = Font.system(size: 22, weight: .bold)
-    static let heading = Font.system(size: 14.5, weight: .semibold)
-    static let label = Font.system(size: 13, weight: .medium)
-    static let caption = Font.system(size: 12)
-    static let micro = Font.system(size: 11, weight: .medium)
-    static let mono = Font.system(size: 11.5, design: .monospaced)
+    static let title = Font.system(size: 26, weight: .bold)
+    static let heading = Font.system(size: 15.5, weight: .semibold)
+    static let label = Font.system(size: 13.5, weight: .medium)
+    static let caption = Font.system(size: 12.5)
+    static let micro = Font.system(size: 11, weight: .semibold)
+    static let mono = Font.system(size: 12, design: .monospaced)
 
-    static let panelRadius: CGFloat = 22
-    static let cardRadius: CGFloat = 14
-    static let rowRadius: CGFloat = 10
-    static let controlHeight: CGFloat = 34
-    static let compactControlHeight: CGFloat = 28
+    static let panelRadius: CGFloat = 28
+    static let radius: CGFloat = 20
+    static let cardRadius: CGFloat = 16
+    static let rowRadius: CGFloat = 12
+    static let controlHeight: CGFloat = 38
+    static let compactControlHeight: CGFloat = 34
 
-    private static func color(
+    static let heroGradient = LinearGradient(
+        colors: [
+            Color(red: 0.16, green: 0.24, blue: 0.62),
+            Color(red: 0.25, green: 0.33, blue: 0.84),
+            Color(red: 0.12, green: 0.44, blue: 0.66)
+        ],
+        startPoint: .topLeading,
+        endPoint: .bottomTrailing
+    )
+
+    private static func dynamicNSColor(
         _ light: UInt32,
         _ dark: UInt32,
         lightAlpha: CGFloat = 1,
         darkAlpha: CGFloat = 1
-    ) -> Color {
-        Color(nsColor: NSColor(name: nil) { appearance in
+    ) -> NSColor {
+        NSColor(name: nil) { appearance in
             let isDark = appearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             let hex = isDark ? dark : light
             let alpha = isDark ? darkAlpha : lightAlpha
@@ -46,7 +61,56 @@ enum PiplyTheme {
                 blue: CGFloat(hex & 0xFF) / 255,
                 alpha: alpha
             )
-        })
+        }
+    }
+
+    private static func color(
+        _ light: UInt32,
+        _ dark: UInt32,
+        lightAlpha: CGFloat = 1,
+        darkAlpha: CGFloat = 1
+    ) -> Color {
+        Color(nsColor: dynamicNSColor(light, dark, lightAlpha: lightAlpha, darkAlpha: darkAlpha))
+    }
+}
+
+@MainActor
+enum PiplyBrandLogo {
+    static let cachedImage: NSImage = render(size: 128)
+
+    private static func render(size: CGFloat) -> NSImage {
+        NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
+            let radius = size * 0.225
+            let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+            let gradient = NSGradient(colors: [
+                NSColor(srgbRed: 0.14, green: 0.20, blue: 0.50, alpha: 1),
+                NSColor(srgbRed: 0.25, green: 0.33, blue: 0.86, alpha: 1),
+                NSColor(srgbRed: 0.10, green: 0.48, blue: 0.68, alpha: 1)
+            ])
+            gradient?.draw(in: path, angle: -42)
+
+            let pipe = NSBezierPath()
+            pipe.move(to: NSPoint(x: size * 0.24, y: size * 0.36))
+            pipe.line(to: NSPoint(x: size * 0.50, y: size * 0.64))
+            pipe.line(to: NSPoint(x: size * 0.76, y: size * 0.36))
+            NSColor(srgbRed: 0.58, green: 0.94, blue: 0.90, alpha: 0.95).setStroke()
+            pipe.lineWidth = size * 0.085
+            pipe.lineCapStyle = .round
+            pipe.lineJoinStyle = .round
+            pipe.stroke()
+
+            let nodeSize = size * 0.18
+            NSColor.white.setFill()
+            for pt in [
+                NSPoint(x: size * 0.24, y: size * 0.36),
+                NSPoint(x: size * 0.50, y: size * 0.64),
+                NSPoint(x: size * 0.76, y: size * 0.36)
+            ] {
+                let dot = NSRect(x: pt.x - nodeSize / 2, y: pt.y - nodeSize / 2, width: nodeSize, height: nodeSize)
+                NSBezierPath(ovalIn: dot).fill()
+            }
+            return true
+        }
     }
 }
 
@@ -54,44 +118,31 @@ struct PiplyBrandLogoView: View {
     let size: CGFloat
 
     var body: some View {
-        let radius = size * 0.24
-        Canvas { context, canvasSize in
-            let rect = CGRect(origin: .zero, size: canvasSize)
-            let bg = Gradient(colors: [
-                Color(red: 0.08, green: 0.16, blue: 0.22),
-                Color(red: 0.04, green: 0.08, blue: 0.12)
-            ])
-            context.fill(
-                Path(roundedRect: rect, cornerRadius: radius),
-                with: .linearGradient(bg, startPoint: .zero, endPoint: CGPoint(x: rect.maxX, y: rect.maxY))
-            )
-            let stroke = max(1.4, size * 0.09)
-            var pipe = Path()
-            pipe.move(to: CGPoint(x: size * 0.24, y: size * 0.64))
-            pipe.addLine(to: CGPoint(x: size * 0.50, y: size * 0.36))
-            pipe.addLine(to: CGPoint(x: size * 0.76, y: size * 0.64))
-            context.stroke(
-                pipe,
-                with: .color(Color(red: 0.30, green: 0.88, blue: 0.78)),
-                style: StrokeStyle(lineWidth: stroke, lineCap: .round, lineJoin: .round)
-            )
-            let nodeSize = size * 0.18
-            for pt in [
-                CGPoint(x: size * 0.24, y: size * 0.64),
-                CGPoint(x: size * 0.50, y: size * 0.36),
-                CGPoint(x: size * 0.76, y: size * 0.64)
-            ] {
-                let dot = CGRect(x: pt.x - nodeSize / 2, y: pt.y - nodeSize / 2, width: nodeSize, height: nodeSize)
-                context.fill(Path(ellipseIn: dot), with: .color(.white))
+        let radius = size * 0.225
+        Image(nsImage: PiplyBrandLogo.cachedImage)
+            .resizable()
+            .interpolation(.high)
+            .scaledToFit()
+            .frame(width: size, height: size)
+            .clipShape(.rect(cornerRadius: radius, style: .continuous))
+            .shadow(color: .black.opacity(0.18), radius: max(2, size * 0.08), y: max(1, size * 0.04))
+            .accessibilityHidden(true)
+    }
+}
+
+struct PiplyVersionBadge: View {
+    var compact = true
+
+    var body: some View {
+        Text("v\(PiplyVersion.current)")
+            .font(.system(size: compact ? 10.5 : 12, weight: .semibold, design: .rounded).monospacedDigit())
+            .foregroundStyle(PiplyTheme.detail)
+            .padding(.horizontal, compact ? 8 : 11)
+            .frame(height: compact ? 20 : 26)
+            .background(PiplyTheme.inset.opacity(0.85), in: Capsule())
+            .overlay {
+                Capsule().strokeBorder(PiplyTheme.edge, lineWidth: 0.6)
             }
-        }
-        .frame(width: size, height: size)
-        .clipShape(.rect(cornerRadius: radius, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .strokeBorder(.white.opacity(0.18), lineWidth: 0.7)
-        }
-        .accessibilityHidden(true)
     }
 }
 
@@ -134,30 +185,78 @@ struct PressFeedback: ButtonStyle {
     }
 }
 
+struct ToolbarFeedback: Equatable {
+    let symbol: String
+    let color: Color
+    var spins = false
+}
+
 struct ToolbarAction: View {
     let title: String
     let symbol: String
+    var fill: Color = PiplyTheme.surface.opacity(0.76)
     var tint: Color?
+    var feedback: (() -> ToolbarFeedback)?
     let action: () -> Void
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var activeFeedback: ToolbarFeedback?
+    @State private var spinDegrees = 0.0
+    @State private var resetTask: Task<Void, Never>?
 
     var body: some View {
-        Button(action: action) {
-            Label(title, systemImage: symbol)
+        let currentSymbol = activeFeedback?.symbol ?? symbol
+        let currentColor = activeFeedback?.color ?? tint ?? PiplyTheme.detail
+        let ringColor = activeFeedback.map { $0.color.opacity(0.55) } ?? PiplyTheme.edge
+        Button {
+            action()
+            triggerFeedback()
+        } label: {
+            Label(title, systemImage: currentSymbol)
                 .labelStyle(.iconOnly)
-                .font(.system(size: 13.5, weight: .medium))
-                .foregroundStyle(tint ?? PiplyTheme.detail)
-                .frame(width: 30, height: 30)
-                .background(
-                    PiplyTheme.surface.opacity(reduceTransparency ? 1 : 0.76),
-                    in: Circle()
-                )
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(currentColor)
+                .rotationEffect(.degrees(spinDegrees))
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: 36, height: 36)
+                .background {
+                    Group {
+                        Circle().fill(reduceTransparency ? PiplyTheme.surface : fill)
+                        #if compiler(>=6.2)
+                        if #available(macOS 26, *), !reduceTransparency {
+                            Color.clear.glassEffect(.regular.interactive(!reduceMotion), in: .circle)
+                        }
+                        #endif
+                    }
+                    .allowsHitTesting(false)
+                }
                 .overlay {
-                    Circle().strokeBorder(PiplyTheme.edge, lineWidth: 0.7)
+                    Circle()
+                        .strokeBorder(ringColor, lineWidth: activeFeedback == nil ? 0.7 : 1.0)
+                        .allowsHitTesting(false)
                 }
                 .contentShape(Circle())
         }
         .buttonStyle(PressFeedback())
         .help(title)
+        .onDisappear { resetTask?.cancel() }
+    }
+
+    private func triggerFeedback() {
+        guard let next = feedback?() else { return }
+        resetTask?.cancel()
+        if next.spins && !reduceMotion {
+            withAnimation(.easeInOut(duration: 0.42)) { spinDegrees += 360 }
+        }
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.16)) {
+            activeFeedback = next
+        }
+        resetTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.2)) {
+                activeFeedback = nil
+            }
+        }
     }
 }
