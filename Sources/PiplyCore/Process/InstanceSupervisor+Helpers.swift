@@ -29,6 +29,13 @@ extension InstanceSupervisor {
             if let expectedRowUid, instance.rowUid != expectedRowUid {
                 throw PiplyError(code: .requestConflict, message: "Instance '\(instanceId)' was replaced concurrently.")
             }
+            guard !isShuttingDown() else {
+                throw PiplyError(code: .requestConflict, message: "Owner is shutting down; start rejected.")
+            }
+            try writeLease?.requireActive()
+            if expectedRetryEpoch == nil {
+                invalidateRetry(instanceId: instanceId)
+            }
             try verifyRetryReservation(instance: instance, expectedRetryEpoch: expectedRetryEpoch)
             if let existing = try readPidState(instanceId: instanceId), existing.state == .ambiguous {
                 throw PiplyError(
@@ -45,10 +52,8 @@ extension InstanceSupervisor {
             return try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
                 if let reused = try checkReusableRunningRecord(instanceId: instanceId) {
                     if file.instances[idx].desiredState != .running {
-                        var nextRow = file.instances[idx]
-                        nextRow.desiredState = .running
-                        nextRow.stampRowIdentity(preserving: file.instances[idx])
-                        file.instances[idx] = nextRow
+                        file.instances[idx].desiredState = .running
+                        file.instances[idx].stampRowIdentity(preserving: instance)
                         file.revision += 1
                         try persist(file)
                     }
@@ -60,12 +65,7 @@ extension InstanceSupervisor {
                         prepared: nil
                     )
                 }
-                return try reserveFreshLaunchLocked(
-                    instance: instance,
-                    plugin: plugin,
-                    exePath: exePath,
-                    revision: rev
-                )
+                return try reserveFreshLaunchLocked(instance: instance, plugin: plugin, exePath: exePath, revision: rev)
             }
         }
     }
@@ -85,28 +85,33 @@ extension InstanceSupervisor {
         exePath: String,
         revision: Int
     ) throws -> StartReservation {
-        let generation = try nextGeneration(instanceId: instance.id)
-        let prepared = try launchBuilder.prepare(
-            instance: instance,
-            plugin: plugin,
-            exePath: exePath,
-            generation: generation
-        )
-        do {
-            try writePidState(prepared.startingRecord)
-        } catch {
-            if let rendered = prepared.startingRecord.renderedConfigPath {
-                try? FileManager.default.removeItem(atPath: rendered)
+        try OwnerWriteLease.run(writeLease) {
+            guard !isShuttingDown() else {
+                throw PiplyError(code: .requestConflict, message: "Owner is shutting down; start rejected.")
             }
-            throw error
+            let generation = try nextGeneration(instanceId: instance.id)
+            let prepared = try launchBuilder.prepare(
+                instance: instance,
+                plugin: plugin,
+                exePath: exePath,
+                generation: generation
+            )
+            do {
+                try writePidState(prepared.startingRecord)
+            } catch {
+                if let rendered = prepared.startingRecord.renderedConfigPath {
+                    try? FileManager.default.removeItem(atPath: rendered)
+                }
+                throw error
+            }
+            return StartReservation(
+                instance: instance,
+                plugin: plugin,
+                expectedRevision: revision,
+                reusedRecord: nil,
+                prepared: prepared
+            )
         }
-        return StartReservation(
-            instance: instance,
-            plugin: plugin,
-            expectedRevision: revision,
-            reusedRecord: nil,
-            prepared: prepared
-        )
     }
 
     func checkReusableRunningRecord(instanceId: String) throws -> RuntimePidState? {
@@ -119,6 +124,11 @@ extension InstanceSupervisor {
         }
         if existing.state == .starting || existing.state == .pendingExec {
             if clock() - existing.startedAtEpochSec > 5.0 {
+                // Stale confirmed pre-spawn placeholder (pid == nil) never spawned a child; clean it (R6-P1-01).
+                if existing.state == .starting && existing.pid == nil {
+                    try removeMatchingPidAndRenderStrict(existing)
+                    return nil
+                }
                 var quarantined = existing
                 quarantined.state = .ambiguous
                 try writePidState(quarantined)
@@ -161,67 +171,38 @@ extension InstanceSupervisor {
             expectedRetryEpoch: expectedRetryEpoch
         )
         if isPortOccupiedExternally(endpoint: instance.socksEndpoint) {
-            cleanupIfMatches(starting)
             throw PiplyError(
                 code: .portConflict,
                 message: "SOCKS port \(instance.socksEndpoint.displayString) is already in use."
             )
         }
         let exePath = prepared.spawnRequest.executablePath
-        // Hash & stat outside registry.lock right before spawn, then verify unchanged post-exec (R5-P1-04).
-        let preExeStat = Self.fileIdentityStat(atPath: exePath)
-        let preExeSHA = UpgradeAcceptanceStore.fileSHA256Hex(atPath: exePath)
+        // Resolve required executable metadata BEFORE spawning so unreadable files fail pre-exec (R6-P2-06).
+        let (preExeStat, preExeSHA) = try ExecutableFileStat.capturePreExec(
+            atPath: exePath,
+            requiresDigest: plugin.manifest.requiresMutationAcceptance == true
+        )
         var (record, preIdentity) = try spawnGatedAndCommit(starting: starting, request: prepared.spawnRequest)
+        var observedIdentity = preIdentity
         let deadline = Date().addingTimeInterval(resolveReadinessTimeout(for: plugin))
         do {
             let liveAfter = try verifyPostExecIdentity(
-                pid: preIdentity.pid,
-                preIdentity: preIdentity,
-                expectedExecutable: exePath
+                pid: preIdentity.pid, preIdentity: preIdentity, expectedExecutable: exePath
             )
-            let postExeStat = Self.fileIdentityStat(atPath: exePath)
-            guard let preExeStat, let postExeStat, preExeStat == postExeStat, let preExeSHA else {
-                throw PiplyError(
-                    code: .requestConflict,
-                    message: "Executable '\(exePath)' changed during launch; retry start."
-                )
+            observedIdentity = liveAfter
+            guard ExecutableFileStat.capture(atPath: exePath) == preExeStat else {
+                throw PiplyError(code: .requestConflict, message: "Executable '\(exePath)' changed during launch.")
             }
             record.executablePath = liveAfter.executablePath
             record.startTimeEpochUs = liveAfter.startTimeEpochUs
             record.executableSHA256 = preExeSHA
             try writePidState(record)
-            try verifyPostStartReadiness(
-                instance: instance,
-                plugin: plugin,
-                identity: liveAfter,
-                deadline: deadline
-            )
+            try verifyPostStartReadiness(instance: instance, plugin: plugin, identity: liveAfter, deadline: deadline)
             return VerifiedPendingLaunch(record: record, identity: liveAfter, deadline: deadline)
         } catch {
-            try rollbackPostExec(identity: preIdentity, record: record, matchExecutable: false)
+            try rollbackPostExec(identity: observedIdentity, record: record, matchExecutable: false)
             throw error
         }
-    }
-
-    private struct FileIdentityStat: Equatable {
-        let dev: dev_t
-        let ino: ino_t
-        let size: off_t
-        let mtimeSec: Int
-        let mtimeNsec: Int
-    }
-
-    private static func fileIdentityStat(atPath path: String) -> FileIdentityStat? {
-        let resolved = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
-        var info = stat()
-        guard stat(resolved, &info) == 0 else { return nil }
-        return FileIdentityStat(
-            dev: info.st_dev,
-            ino: info.st_ino,
-            size: info.st_size,
-            mtimeSec: info.st_mtimespec.tv_sec,
-            mtimeNsec: info.st_mtimespec.tv_nsec
-        )
     }
 
     private func spawnGatedAndCommit(
@@ -270,16 +251,13 @@ extension InstanceSupervisor {
             throw PiplyError(code: .requestConflict, message: "Start reservation for '\(id)' was cancelled.")
         }
         if let expected = expectedRetryEpoch, currentRetryEpoch(id) != expected {
-            cleanupIfMatches(starting)
             throw PiplyError(code: .requestConflict, message: "Automatic retry for '\(id)' was superseded.")
         }
         guard let latest = try instanceStore.get(id: id),
               latest.matchesLaunchContract(reservation.instance) else {
-            cleanupIfMatches(starting)
             throw PiplyError(code: .requestConflict, message: "Instance '\(id)' changed before spawn.")
         }
         if expectedRetryEpoch != nil && latest.desiredState != .running {
-            cleanupIfMatches(starting)
             throw PiplyError(code: .requestConflict, message: "Automatic retry for '\(id)' cancelled by stop.")
         }
     }

@@ -204,7 +204,7 @@ TMP_OUT="${OUT_PATH}.tmp.$$"
 EXISTING_ENTRIES='{}'
 EXISTING_RETAINED='{}'
 if [[ -f "$OUT_PATH" ]]; then
-    EXISTING_ENTRIES="$(jq -c '.entries // {}' "$OUT_PATH" 2>/dev/null || echo '{}')"
+    EXISTING_ENTRIES="$(jq -c 'if (.entries == null and .pluginId != null) then { (.pluginId): . } else (.entries // {}) end' "$OUT_PATH" 2>/dev/null || echo '{}')"
     EXISTING_RETAINED="$(jq -c '.retained // {}' "$OUT_PATH" 2>/dev/null || echo '{}')"
 fi
 jq -n \
@@ -220,9 +220,12 @@ jq -n \
     --arg ts "$GENERATED_AT" '
     ($prev.yamabiko // null) as $old
     | ($prevRetained.yamabiko // []) as $oldRet
-    | (if ($old != null and ($old.candidateSHA256 | ascii_downcase) != ($sha | ascii_downcase))
-       then ([$old] + ($oldRet | map(select((.candidateSHA256 | ascii_downcase) != ($old.candidateSHA256 | ascii_downcase)))))[:2]
-       else $oldRet[:2]
+    | ($sha | ascii_downcase) as $inSha
+    | ($oldRet | map(select(((.candidateSHA256 | ascii_downcase) != $inSha or .manifestSHA256 != $msha)
+        and ($old == null or (.candidateSHA256 | ascii_downcase) != ($old.candidateSHA256 | ascii_downcase) or .manifestSHA256 != $old.manifestSHA256)))) as $filtered
+    | (if ($old != null and ((($old.candidateSHA256 | ascii_downcase) != $inSha) or ($old.manifestSHA256 != $msha)))
+       then ([$old] + $filtered)[:2]
+       else $filtered[:2]
        end) as $nextRet
     | {
         schemaVersion: 1,

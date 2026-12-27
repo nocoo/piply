@@ -250,3 +250,41 @@ public struct InstanceLaunchBuilder: Sendable {
         return [exePath] + substituted
     }
 }
+
+struct ExecutableFileStat: Equatable, Sendable {
+    let dev: dev_t
+    let ino: ino_t
+    let size: off_t
+    let mtimeSec: Int
+    let mtimeNsec: Int
+
+    static func capture(atPath path: String) -> ExecutableFileStat? {
+        let resolved = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+        var info = stat()
+        guard stat(resolved, &info) == 0 else { return nil }
+        return ExecutableFileStat(
+            dev: info.st_dev,
+            ino: info.st_ino,
+            size: info.st_size,
+            mtimeSec: info.st_mtimespec.tv_sec,
+            mtimeNsec: info.st_mtimespec.tv_nsec
+        )
+    }
+
+    static func capturePreExec(
+        atPath exePath: String,
+        requiresDigest: Bool
+    ) throws -> (stat: ExecutableFileStat, sha256: String?) {
+        guard let preStat = capture(atPath: exePath) else {
+            throw PiplyError(code: .permissionDenied, message: "Cannot stat executable '\(exePath)'.")
+        }
+        let sha = UpgradeAcceptanceStore.fileSHA256Hex(atPath: exePath)
+        if requiresDigest && sha == nil {
+            throw PiplyError(
+                code: .permissionDenied,
+                message: "Cannot read executable '\(exePath)' to compute required digest."
+            )
+        }
+        return (preStat, sha)
+    }
+}

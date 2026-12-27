@@ -163,9 +163,6 @@ public final class InstanceSupervisor: @unchecked Sendable {
         guard !isShuttingDown() else {
             throw PiplyError(code: .requestConflict, message: "Owner is shutting down; start rejected.")
         }
-        if expectedRetryEpoch == nil {
-            invalidateRetry(instanceId: instanceId)
-        }
         // Phase 1: Reserve under strict lock order (registry.lock -> inst-<id>.lock), then release registry for I/O.
         let reservation = try reserveStart(
             instanceId: instanceId,
@@ -224,14 +221,19 @@ public final class InstanceSupervisor: @unchecked Sendable {
             case let .alreadyIdle(gen):
                 stoppedGeneration = gen
             case let .reserved(prevState, reservedRecord):
-                stoppedGeneration = try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
-                    try stopLocked(
-                        instanceId: instanceId,
-                        timeoutSec: timeoutSec,
-                        reservedStop: (reservedRecord, prevState),
-                        bypassLease: false,
-                        gracefulControlQuit: gracefulControlQuit
-                    )
+                do {
+                    stoppedGeneration = try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
+                        try stopLocked(
+                            instanceId: instanceId,
+                            timeoutSec: timeoutSec,
+                            reservedStop: (reservedRecord, prevState),
+                            bypassLease: false,
+                            gracefulControlQuit: gracefulControlQuit
+                        )
+                    }
+                } catch {
+                    restoreReservedStopIfStillStopping(reservedRecord: reservedRecord, prevState: prevState)
+                    throw error
                 }
             }
         } else {
@@ -337,9 +339,33 @@ public final class InstanceSupervisor: @unchecked Sendable {
         }
         if policy == .detach {
             for inst in instances {
+                cleanupUncommittedLaunchOnDetach(instance: inst, residuals: &residuals)
                 enforceDetachLogCeiling(instance: inst)
             }
         }
         return residuals
+    }
+
+    private func cleanupUncommittedLaunchOnDetach(instance: InstanceDefinition, residuals: inout [String]) {
+        do {
+            try FileLock.withLock(at: paths.instanceLockURL(for: instance.id)) {
+                guard let rec = try readPidState(instanceId: instance.id),
+                      rec.state == .starting || rec.state == .pendingExec else {
+                    return
+                }
+                if rec.pid == nil {
+                    cleanupIfMatches(rec, bypassLease: true)
+                    return
+                }
+                _ = try stopLocked(
+                    instanceId: instance.id,
+                    timeoutSec: 3,
+                    bypassLease: true,
+                    gracefulControlQuit: nil
+                )
+            }
+        } catch {
+            residuals.append("\(instance.id): \(error)")
+        }
     }
 }

@@ -284,16 +284,39 @@ extension InstanceSupervisor {
         }
     }
 
-    private func removeMatchingPidAndRenderStrict(_ record: RuntimePidState) throws {
+    /// Removes rendered config FIRST, then PID file, propagating non-missing errors so retry can clean both (R6-P2-01).
+    func removeMatchingPidAndRenderStrict(_ record: RuntimePidState) throws {
         try OwnerWriteLease.run(writeLease) {
+            if let rendered = record.renderedConfigPath {
+                do {
+                    try FileManager.default.removeItem(atPath: rendered)
+                } catch let err as NSError where err.domain == NSCocoaErrorDomain && err.code == NSFileNoSuchFileError {
+                    // Already removed.
+                }
+            }
             let pidURL = paths.pidStateURL(for: record.instanceId)
             do {
                 try FileManager.default.removeItem(at: pidURL)
             } catch let err as NSError where err.domain == NSCocoaErrorDomain && err.code == NSFileNoSuchFileError {
                 // Already removed.
             }
-            if let rendered = record.renderedConfigPath {
-                try? FileManager.default.removeItem(atPath: rendered)
+        }
+    }
+
+    func restoreReservedStopIfStillStopping(reservedRecord: RuntimePidState, prevState: PidRecordState) {
+        guard prevState != .stopping else { return }
+        try? FileLock.withLock(at: paths.instanceLockURL(for: reservedRecord.instanceId)) {
+            guard var current = try readPidState(instanceId: reservedRecord.instanceId),
+                  current.state == .stopping,
+                  current.operationId == reservedRecord.operationId,
+                  current.launchId == reservedRecord.launchId,
+                  current.generation == reservedRecord.generation else {
+                return
+            }
+            current.state = prevState
+            try writePidState(current)
+            if let ident = current.identity, prevState == .running {
+                restoreSupervisionWatcher(record: current, identity: ident)
             }
         }
     }

@@ -104,8 +104,14 @@ extension InstanceSupervisor {
         try? FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
             guard let current = try? readPidState(instanceId: instanceId),
                   current.generation == generation,
-                  current.identity?.matchesStableIdentity(identity) == true else { return }
-            if current.state == .ambiguous {
+                  let curIdent = current.identity else { return }
+            let exactMatch = curIdent.matchesStableIdentity(identity)
+            let transitionalMatch = (current.state == .ambiguous || current.state == .pendingExec)
+                && curIdent.pid == identity.pid
+                && curIdent.startTimeEpochUs == identity.startTimeEpochUs
+                && curIdent.uid == identity.uid
+            guard exactMatch || transitionalMatch else { return }
+            if current.state == .ambiguous || !exactMatch {
                 guard inspector.observeProcess(pid: identity.pid) == .gone else { return }
             }
             exitedRecord = current
@@ -481,7 +487,6 @@ extension InstanceSupervisor {
     func isInBackoff(instanceId: String) -> Bool {
         stateLock.lock(); defer { stateLock.unlock() }; return backoffInstances.contains(instanceId)
     }
-
     func isShuttingDown() -> Bool {
         stateLock.lock(); defer { stateLock.unlock() }; return shuttingDown
     }

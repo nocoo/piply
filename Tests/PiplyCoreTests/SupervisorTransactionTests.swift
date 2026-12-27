@@ -276,7 +276,7 @@ final class SupervisorTransactionTests: XCTestCase {
                 XCTAssertEqual((err as? PiplyError)?.code, .requestConflict)
             }
         }
-        let stale = makeRec(id: "grd1", state: .starting, pid: nil, age: 30, paths: paths)
+        let stale = makeRec(id: "grd1", state: .pendingExec, pid: getpid(), age: 30, paths: paths)
         try AtomicFileWriter.writePrivate(JSONEncoder().encode(stale), to: paths.pidStateURL(for: "grd1"))
         XCTAssertThrowsError(try sup.start(instanceId: "grd1")) { err in
             XCTAssertEqual((err as? PiplyError)?.code, .ambiguousTarget)

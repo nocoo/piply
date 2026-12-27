@@ -105,12 +105,21 @@ public struct UpgradeAcceptanceStore: Sendable {
                 entries[single.pluginId] = single
             }
         }
-        if let previous = entries[receipt.pluginId],
-           previous.candidateSHA256.lowercased() != receipt.candidateSHA256.lowercased() {
-            var priorList = retained[receipt.pluginId] ?? []
-            priorList.removeAll { $0.candidateSHA256.lowercased() == previous.candidateSHA256.lowercased() }
-            priorList.insert(previous, at: 0)
-            retained[receipt.pluginId] = Array(priorList.prefix(2))
+        if let previous = entries[receipt.pluginId] {
+            let incomingKey = (receipt.candidateSHA256.lowercased(), receipt.manifestSHA256)
+            let previousKey = (previous.candidateSHA256.lowercased(), previous.manifestSHA256)
+            var priorList = (retained[receipt.pluginId] ?? []).filter { item in
+                let key = (item.candidateSHA256.lowercased(), item.manifestSHA256)
+                return key != incomingKey && key != previousKey
+            }
+            if previousKey != incomingKey {
+                priorList.insert(previous, at: 0)
+            }
+            if priorList.isEmpty {
+                retained.removeValue(forKey: receipt.pluginId)
+            } else {
+                retained[receipt.pluginId] = Array(priorList.prefix(2))
+            }
         }
         entries[receipt.pluginId] = receipt
         let registry = UpgradeAcceptanceRegistry(entries: entries, retained: retained.isEmpty ? nil : retained)
