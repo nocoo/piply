@@ -7,12 +7,24 @@ public struct DarwinProcessInspector: ProcessInspecting {
     public init() {}
 
     public func liveIdentity(pid: Int32) -> ProcessIdentity? {
-        guard pid > 0 else { return nil }
+        guard case let .alive(ident) = observeProcess(pid: pid) else { return nil }
+        return ident
+    }
+
+    public func observeProcess(pid: Int32) -> ProcessLivenessObservation {
+        guard pid > 0 else { return .gone }
         var bsdInfo = proc_bsdinfo()
         let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.stride)
         let got = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, bsdSize)
-        guard got == bsdSize else { return nil }
-
+        guard got == bsdSize else {
+            if isZombieViaSysctl(pid: pid) {
+                return .gone
+            }
+            return (kill(pid, 0) == -1 && errno == ESRCH) ? .gone : .unknown
+        }
+        if bsdInfo.pbi_status == SZOMB {
+            return .gone
+        }
         var pathBuf = [CChar](repeating: 0, count: Self.maxPathLength)
         let pathLen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
         let exePath: String
@@ -26,14 +38,22 @@ public struct DarwinProcessInspector: ProcessInspecting {
         let startUs = Int64(bsdInfo.pbi_start_tvsec) * 1_000_000 + Int64(bsdInfo.pbi_start_tvusec)
         let pgid = getpgid(pid)
         let sid = getsid(pid)
-        return ProcessIdentity(
+        return .alive(ProcessIdentity(
             pid: pid,
             pgid: pgid >= 0 ? pgid : Int32(bsdInfo.pbi_pgid),
             sid: sid >= 0 ? sid : pid,
             uid: bsdInfo.pbi_uid,
             startTimeEpochUs: startUs,
             executablePath: exePath
-        )
+        ))
+    }
+
+    private func isZombieViaSysctl(pid: Int32) -> Bool {
+        var kp = kinfo_proc()
+        var size = MemoryLayout<kinfo_proc>.stride
+        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+        let rc = sysctl(&mib, UInt32(mib.count), &kp, &size, nil, 0)
+        return rc == 0 && size == MemoryLayout<kinfo_proc>.stride && Int32(kp.kp_proc.p_stat) == SZOMB
     }
 
     public func listeningSockets(pid: Int32) -> [ListeningSocketInfo] {
@@ -137,24 +157,32 @@ public struct DarwinProcessInspector: ProcessInspecting {
         return UnixPeerCredentials(pid: peerPid, uid: cred.cr_uid)
     }
 
-    /// Incrementally scans process socket descriptors; returns false on inspection failure.
+    /// Incrementally scans process socket descriptors; returns false on inspection failure (R2-P1-04).
     private func visitTCPSockets(pid: Int32, visitor: (socket_fdinfo) -> Bool) -> Bool {
         guard pid > 0 else { return false }
         let bufSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-        guard bufSize >= 0 else { return false }
-        if bufSize == 0 { return true }
+        // A live process has at least stdio descriptors; <= 0 indicates inspection failure/EPERM/ESRCH.
+        guard bufSize > 0 else { return false }
         let fdStride = MemoryLayout<proc_fdinfo>.stride
         let count = Int(bufSize) / fdStride + 16
         var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: count)
         let filled = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, Int32(count * fdStride))
-        guard filled >= 0 else { return false }
+        guard filled > 0 else { return false }
 
         let actualCount = Int(filled) / fdStride
         let sockSize = Int32(MemoryLayout<socket_fdinfo>.stride)
         for idx in 0..<actualCount where fds[idx].proc_fdtype == PROX_FDTYPE_SOCKET {
             var info = socket_fdinfo()
+            errno = 0
             let got = proc_pidfdinfo(pid, fds[idx].proc_fd, PROC_PIDFDSOCKETINFO, &info, sockSize)
-            if got == sockSize && info.psi.soi_kind == SOCKINFO_TCP {
+            if got != sockSize {
+                let err = errno
+                if err == EBADF || err == ENOENT {
+                    continue
+                }
+                return false
+            }
+            if info.psi.soi_kind == SOCKINFO_TCP {
                 if !visitor(info) { return true }
             }
         }

@@ -113,7 +113,14 @@ public struct GatedSpawner: Sendable {
         let rc = piply_gated_spawn_commit(fds.goFd, fds.errFd, &execErrno)
         guard rc == 0 else {
             let code = execErrno != 0 ? execErrno : rc
-            reapChild(pid: pending.pid)
+            if code == ETIMEDOUT {
+                // Indeterminate exec timeout: never block on unbounded waitpid; caller owns bounded rollback (R2-P1-05).
+                throw PiplyError(
+                    code: .gracefulTimeout,
+                    message: "Timed out waiting for execve completion on pid \(pending.pid)."
+                )
+            }
+            reapChildBounded(pid: pending.pid)
             throw PiplyError(
                 code: .runtimeError,
                 message: "execve failed for pid \(pending.pid): \(String(cString: strerror(code)))"
@@ -129,11 +136,17 @@ public struct GatedSpawner: Sendable {
         return piply_gated_spawn_abort(pending.pid, fds.goFd, fds.errFd)
     }
 
-    private func reapChild(pid: Int32) {
+    private func reapChildBounded(pid: Int32) {
         var status: Int32 = 0
-        while waitpid(pid, &status, 0) < 0 {
-            if errno == EINTR { continue }
-            break
+        for attempt in 0..<100 {
+            let res = waitpid(pid, &status, WNOHANG)
+            if res == pid { return }
+            if res < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+            if attempt == 20 { _ = kill(pid, SIGKILL) }
+            Thread.sleep(forTimeInterval: 0.01)
         }
     }
 

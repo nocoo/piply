@@ -49,8 +49,10 @@ public final class InstanceSupervisor: @unchecked Sendable {
     var runtimeObserver: (@Sendable () -> Void)?
     var retryPolicies: [String: BackoffPolicy] = [:]
     var retryTimers: [String: DispatchWorkItem] = [:]
+    var retryEpochs: [String: UInt64] = [:]
     var backoffInstances: Set<String> = []
     var shuttingDown = false
+    var beforeStartCommitHook: (@Sendable () -> Void)?
 
     public init(
         paths: ConfigPaths,
@@ -100,6 +102,7 @@ public final class InstanceSupervisor: @unchecked Sendable {
     public func startAutoStartInstances() {
         let instances = (try? instanceStore.list()) ?? []
         for inst in instances where inst.autoStart {
+            if isShuttingDown() { break }
             if snapshot(instance: inst).observedState == .stopped {
                 _ = try? start(instanceId: inst.id)
             }
@@ -133,53 +136,43 @@ public final class InstanceSupervisor: @unchecked Sendable {
     }
 
     public func start(instanceId: String) throws -> RuntimePidState {
-        try paths.ensureDirectories()
-        cancelRetry(instanceId: instanceId)
-        guard let instance = try instanceStore.get(id: instanceId) else {
-            throw PiplyError(code: .notFound, message: "Instance '\(instanceId)' not found.")
-        }
-        if let existing = try readPidState(instanceId: instanceId), existing.state == .ambiguous {
-            throw PiplyError(
-                code: .ambiguousTarget,
-                message: "Instance '\(instanceId)' is quarantined as ambiguous; inspect before starting."
-            )
-        }
-        let plugin = try registry.loadPlugin(id: instance.pluginId)
-        let exePath = try registry.resolveExecutable(for: plugin, override: instance.executableOverride)
-        try registry.requireTrustedForExecution(plugin: plugin, executablePath: exePath)
-        try launchBuilder.validatePreSpawn(instance: instance, plugin: plugin)
+        try startInternal(instanceId: instanceId, expectedRetryEpoch: nil)
+    }
 
-        var reusedExisting = false
-        let record = try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
-            if let reused = try checkExistingBeforeStart(instanceId: instanceId) {
-                reusedExisting = true
-                return reused
-            }
-            if isPortOccupiedExternally(endpoint: instance.socksEndpoint) {
-                throw PiplyError(
-                    code: .portConflict,
-                    message: "SOCKS port \(instance.socksEndpoint.displayString) is already in use."
-                )
-            }
-            return try launchLocked(instance: instance, plugin: plugin, exePath: exePath)
+    func startInternal(instanceId: String, expectedRetryEpoch: UInt64?) throws -> RuntimePidState {
+        try paths.ensureDirectories()
+        guard !isShuttingDown() else {
+            throw PiplyError(code: .requestConflict, message: "Owner is shutting down; start rejected.")
         }
-        // Strict lock order (owner -> registry -> inst): commit desiredState AFTER releasing inst lock.
-        do {
-            try instanceStore.setDesiredState(
-                id: instanceId,
-                state: .running,
-                expectedLaunchMatch: reusedExisting ? nil : instance
+        if expectedRetryEpoch == nil {
+            invalidateRetry(instanceId: instanceId)
+        }
+        // Phase 1: Reserve under strict lock order (registry.lock -> inst-<id>.lock), then release registry for I/O.
+        let reservation = try reserveStart(instanceId: instanceId, expectedRetryEpoch: expectedRetryEpoch)
+        if let reused = reservation.reusedRecord {
+            notifyObserver()
+            return reused
+        }
+        guard let prepared = reservation.prepared else {
+            throw PiplyError(code: .runtimeError, message: "Missing launch preparation for '\(instanceId)'.")
+        }
+        let livePending = try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
+            try executeSpawnAndReadiness(
+                instance: reservation.instance,
+                plugin: reservation.plugin,
+                prepared: prepared
             )
-        } catch {
-            if !reusedExisting, let ident = record.identity {
-                try? FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
-                    rollbackPostExec(identity: ident, record: record, matchExecutable: true)
-                }
-            }
-            throw error
         }
+        beforeStartCommitHook?()
+        // Phase 3: Conditional commit under strict lock order (registry.lock -> inst-<id>.lock).
+        let committed = try commitStartedLaunch(
+            reservation: reservation,
+            record: livePending.record,
+            liveIdentity: livePending.identity,
+            expectedRetryEpoch: expectedRetryEpoch
+        )
         notifyObserver()
-        return record
+        return committed
     }
 
     public func stop(
@@ -187,51 +180,11 @@ public final class InstanceSupervisor: @unchecked Sendable {
         timeoutSec: Int? = nil,
         gracefulControlQuit: ((RuntimePidState) -> Bool)? = nil
     ) throws {
-        cancelRetry(instanceId: instanceId)
-        try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
-            guard var record = try readPidState(instanceId: instanceId) else { return }
-            guard let ident = record.identity else {
-                if record.state == .ambiguous {
-                    throw PiplyError(
-                        code: .ambiguousTarget,
-                        message: "Instance '\(instanceId)' is quarantined as ambiguous without process identity."
-                    )
-                }
-                cleanupStoppedRecord(record)
-                return
-            }
-            let live = inspector.liveIdentity(pid: ident.pid)
-            if live == nil {
-                if isPidDefinitelyAbsent(ident.pid) {
-                    cleanupStoppedRecord(record)
-                    return
-                }
-                record.state = .ambiguous
-                try writePidState(record)
-                throw PiplyError(
-                    code: .ambiguousTarget,
-                    message: "Unable to verify identity of pid \(ident.pid); quarantined as ambiguous."
-                )
-            }
-            guard let live, live.matchesStableIdentity(ident) else {
-                cleanupStoppedRecord(record)
-                return
-            }
-            record.state = .stopping
-            try writePidState(record)
-            reaper.cancelWatch(instanceId: instanceId, generation: record.generation)
-
-            let waitSec = max(1, timeoutSec ?? 3)
-            if let quitHook = gracefulControlQuit, quitHook(record) {
-                if waitForExit(identity: ident, timeoutSec: Double(waitSec), matchExecutable: true) {
-                    cleanupStoppedRecord(record)
-                    return
-                }
-            }
-            try terminateVerified(identity: ident, timeoutSec: Double(waitSec), matchExecutable: true)
-            cleanupStoppedRecord(record)
+        invalidateRetry(instanceId: instanceId)
+        let stoppedGeneration = try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
+            try stopLocked(instanceId: instanceId, timeoutSec: timeoutSec, gracefulControlQuit: gracefulControlQuit)
         }
-        try? instanceStore.setDesiredState(id: instanceId, state: .stopped)
+        try commitDesiredStopped(instanceId: instanceId, expectedStoppedGeneration: stoppedGeneration)
         notifyObserver()
     }
 
@@ -250,7 +203,7 @@ public final class InstanceSupervisor: @unchecked Sendable {
         gracefulControlQuit: ((RuntimePidState) -> Bool)? = nil
     ) throws -> InstanceDefinition {
         try stop(instanceId: instanceId, timeoutSec: timeoutSec, gracefulControlQuit: gracefulControlQuit)
-        // Strict lock order: registry.lock -> inst-<id>.lock prevents concurrent start between stop and delete.
+        // Strict lock order: registry.lock -> inst-<id>.lock; retain generation file so recreated IDs stay monotonic.
         let removed = try instanceStore.removeIf(id: instanceId) {
             try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
                 if let residual = try readPidState(instanceId: instanceId) {
@@ -261,29 +214,35 @@ public final class InstanceSupervisor: @unchecked Sendable {
                 }
             }
         }
-        try? FileManager.default.removeItem(at: paths.generationURL(for: instanceId))
         notifyObserver()
         return removed
     }
 
+    @discardableResult
     public func shutdownAll(
         policy: QuitPolicy,
         gracefulControlQuit: ((InstanceDefinition, RuntimePidState) -> Bool)? = nil
-    ) {
+    ) -> [String] {
         beginShutdown()
         let instances = (try? instanceStore.list()) ?? []
-        if policy == .stop {
+        var residuals: [String] = []
+        if policy == .stop || policy == .ask {
             for inst in instances {
-                try? stop(instanceId: inst.id, timeoutSec: 3) { state in
-                    gracefulControlQuit?(inst, state) ?? false
+                do {
+                    try stop(instanceId: inst.id, timeoutSec: 3) { state in
+                        gracefulControlQuit?(inst, state) ?? false
+                    }
+                } catch {
+                    residuals.append("\(inst.id): \(error)")
                 }
             }
-            return
+            return residuals
         }
         if policy == .detach {
             for inst in instances {
-                handleDetachLogPolicy(instance: inst, gracefulControlQuit: gracefulControlQuit)
+                enforceDetachLogCeiling(instance: inst)
             }
         }
+        return residuals
     }
 }

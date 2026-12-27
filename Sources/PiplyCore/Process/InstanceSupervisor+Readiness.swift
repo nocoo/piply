@@ -74,8 +74,12 @@ extension InstanceSupervisor {
         identity: ProcessIdentity,
         deadline: Date
     ) throws {
+        let probe = plugin.manifest.health.probe
+        guard probe == "socks5Handshake" || probe == "processAlive" else {
+            throw PiplyError(code: .invalidArgs, message: "Unsupported health.probe '\(probe)' in manifest.")
+        }
         let privatePorts = collectPrivatePorts(for: instance)
-        let requireSOCKS = plugin.manifest.health.probe == "socks5Handshake"
+        let requireSOCKS = probe == "socks5Handshake"
         var sawInspectionFailure = false
         while Date() < deadline {
             try assertProcessStillAlive(instanceId: instance.id, identity: identity)
@@ -139,14 +143,24 @@ extension InstanceSupervisor {
               report.greeting.status == .ok || report.greeting.status == .authRequired else {
             return false
         }
-        if let finalSockets = inspector.inspectListeningSockets(pid: identity.pid) {
-            try BindAuditor.audit(
-                sockets: finalSockets,
-                policy: instance.bindPolicy,
-                socksPort: instance.socksEndpoint.port,
-                privatePorts: privatePorts
-            )
+        // Require a complete post-greeting scan, exact SOCKS ownership, bind audit, and live identity (R2-P1-04).
+        guard let finalSockets = inspector.inspectListeningSockets(pid: identity.pid) else {
+            return false
         }
+        try BindAuditor.audit(
+            sockets: finalSockets,
+            policy: instance.bindPolicy,
+            socksPort: instance.socksEndpoint.port,
+            privatePorts: privatePorts
+        )
+        guard hasExactSOCKSListener(
+            sockets: finalSockets,
+            endpoint: instance.socksEndpoint,
+            policy: instance.bindPolicy
+        ) else {
+            return false
+        }
+        try assertProcessStillAlive(instanceId: instance.id, identity: identity)
         return true
     }
 

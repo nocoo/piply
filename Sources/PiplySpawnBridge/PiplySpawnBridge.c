@@ -2,9 +2,11 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <libproc.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -85,13 +87,39 @@ static int ensure_fd_above_stdio(int fd) {
     return moved;
 }
 
-static void close_unlisted_fds(int keep1, int keep2, int keep3) {
-    struct rlimit rl;
-    int limit = 16384;
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < (rlim_t)limit) {
-        limit = (int)rl.rlim_cur;
+static int compute_parent_fd_limit(int min_limit) {
+    int limit = min_limit;
+    int buf_size = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, NULL, 0);
+    if (buf_size > 0) {
+        size_t count = ((size_t)buf_size / sizeof(struct proc_fdinfo)) + 32;
+        struct proc_fdinfo *fds = (struct proc_fdinfo *)malloc(count * sizeof(struct proc_fdinfo));
+        if (fds) {
+            int filled = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fds, (int)(count * sizeof(struct proc_fdinfo)));
+            if (filled > 0) {
+                int n = filled / (int)sizeof(struct proc_fdinfo);
+                for (int i = 0; i < n; i++) {
+                    if (fds[i].proc_fd + 1 > limit) {
+                        limit = fds[i].proc_fd + 1;
+                    }
+                }
+            }
+            free(fds);
+            return limit + 32;
+        }
     }
-    for (int fd = 3; fd < limit; fd++) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > 0 && rl.rlim_cur < 65536) {
+        if ((int)rl.rlim_cur > limit) {
+            limit = (int)rl.rlim_cur;
+        }
+    } else if (limit < 16384) {
+        limit = 16384;
+    }
+    return limit;
+}
+
+static void close_unlisted_fds(int keep1, int keep2, int keep3, int close_limit) {
+    for (int fd = 3; fd < close_limit; fd++) {
         if (fd != keep1 && fd != keep2 && fd != keep3) {
             close(fd);
         }
@@ -138,6 +166,14 @@ int piply_gated_spawn_begin(
     set_cloexec(err_pipe[1]);
     (void)fcntl(go_pipe[1], F_SETNOSIGPIPE, 1);
 
+    int max_pipe_fd = ready_pipe[1];
+    if (go_pipe[0] > max_pipe_fd) { max_pipe_fd = go_pipe[0]; }
+    if (err_pipe[1] > max_pipe_fd) { max_pipe_fd = err_pipe[1]; }
+    if (ready_pipe[0] > max_pipe_fd) { max_pipe_fd = ready_pipe[0]; }
+    if (go_pipe[1] > max_pipe_fd) { max_pipe_fd = go_pipe[1]; }
+    if (err_pipe[0] > max_pipe_fd) { max_pipe_fd = err_pipe[0]; }
+    int child_fd_limit = compute_parent_fd_limit(max_pipe_fd + 16);
+
     pid_t pid = fork();
     if (pid < 0) {
         int e = errno;
@@ -158,7 +194,10 @@ int piply_gated_spawn_begin(
         if (child_ready < 0 || child_go < 0 || child_err < 0) {
             _exit(125);
         }
-        close_unlisted_fds(child_ready, child_go, child_err);
+        if (child_ready + 1 > child_fd_limit) { child_fd_limit = child_ready + 1; }
+        if (child_go + 1 > child_fd_limit) { child_fd_limit = child_go + 1; }
+        if (child_err + 1 > child_fd_limit) { child_fd_limit = child_err + 1; }
+        close_unlisted_fds(child_ready, child_go, child_err, child_fd_limit);
 
         if (setsid() == (pid_t)-1) {
             int e = errno;
@@ -323,11 +362,19 @@ bool piply_gated_spawn_abort(
         return false;
     }
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0) {
-        if (errno == EINTR) {
-            continue;
+    for (int i = 0; i < 100; i++) {
+        pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) {
+            return true;
         }
-        return false;
+        if (r < 0) {
+            if (errno == EINTR) { continue; }
+            return false;
+        }
+        if (i == 20) {
+            (void)kill(pid, SIGKILL);
+        }
+        usleep(10000);
     }
-    return true;
+    return false;
 }

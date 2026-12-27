@@ -66,13 +66,19 @@ public final class ChildReaper: @unchecked Sendable {
         }
         source.resume()
 
-        // Post-registration revalidation using kernel identity (never waitpid).
+        // Post-registration revalidation using unified observation (never treat .unknown as exited, R2-P1-03).
         queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             guard let self, self.isRegistered(key: key) else { return }
-            let stillAlive = self.inspector.liveIdentity(pid: identity.pid)?.matchesStableIdentity(identity) == true
-            if !stillAlive, let active = self.take(key: key) {
-                active.cancel()
-                onExit(instanceId, generation, identity, .adoptedExitedUnknownStatus)
+            switch self.inspector.observeProcess(pid: identity.pid) {
+            case let .alive(live) where live.matchesStableIdentity(identity):
+                return
+            case .unknown:
+                return
+            case .gone, .alive:
+                if let active = self.take(key: key) {
+                    active.cancel()
+                    onExit(instanceId, generation, identity, .adoptedExitedUnknownStatus)
+                }
             }
         }
     }

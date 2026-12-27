@@ -84,6 +84,12 @@ public struct UnixPeerCredentials: Sendable, Equatable {
     }
 }
 
+public enum ProcessLivenessObservation: Sendable, Equatable {
+    case alive(ProcessIdentity)
+    case gone
+    case unknown
+}
+
 public enum PidRecordState: String, Sendable, Codable, Equatable {
     case starting
     case pendingExec
@@ -111,6 +117,9 @@ public struct RuntimePidState: Sendable, Codable, Equatable {
     public var pluginSource: PluginSourceKind
     public var manifestSHA256: String
     public var startedAtEpochSec: Double
+    public var launchId: String?
+    public var pinnedConfigMode: String?
+    public var pinnedEndpointsResolved: Bool?
     public var pinnedMetricsEndpoint: HostPort?
     public var pinnedControlEndpoint: LocalEndpoint?
 
@@ -194,6 +203,7 @@ public enum BindAuditor {
 
 public protocol ProcessInspecting: ListenerOwnershipChecking, Sendable {
     func liveIdentity(pid: Int32) -> ProcessIdentity?
+    func observeProcess(pid: Int32) -> ProcessLivenessObservation
     func listeningSockets(pid: Int32) -> [ListeningSocketInfo]
     func inspectListeningSockets(pid: Int32) -> [ListeningSocketInfo]?
     func hasEstablishedTCPPeer(pid: Int32, expectedTuple: EstablishedTCPTuple) -> Bool
@@ -202,6 +212,14 @@ public protocol ProcessInspecting: ListenerOwnershipChecking, Sendable {
 }
 
 public extension ProcessInspecting {
+    func observeProcess(pid: Int32) -> ProcessLivenessObservation {
+        guard pid > 0 else { return .gone }
+        if let ident = liveIdentity(pid: pid) {
+            return .alive(ident)
+        }
+        return (kill(pid, 0) == -1 && errno == ESRCH) ? .gone : .unknown
+    }
+
     func inspectListeningSockets(pid: Int32) -> [ListeningSocketInfo]? {
         listeningSockets(pid: pid)
     }

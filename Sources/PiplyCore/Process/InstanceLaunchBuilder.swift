@@ -30,6 +30,13 @@ public struct InstanceLaunchBuilder: Sendable {
         if case let .externalConfig(ext) = instance.configSource {
             try FileSecurity.validatePrivateRegularFile(at: URL(fileURLWithPath: ext.path))
         }
+        let sink = plugin.manifest.runtime.logSink
+        if sink.mode == .hostManagedFile && sink.detachedOutputPolicy != .discardAfterStart {
+            throw PiplyError(
+                code: .invalidArgs,
+                message: "Host-managed log sink requires detachedOutputPolicy 'discardAfterStart'."
+            )
+        }
     }
 
     public func prepare(
@@ -121,6 +128,9 @@ public struct InstanceLaunchBuilder: Sendable {
             pluginSource: plugin.source,
             manifestSHA256: plugin.manifestSHA256,
             startedAtEpochSec: Date().timeIntervalSince1970,
+            launchId: UUID().uuidString.lowercased(),
+            pinnedConfigMode: instance.configSource.modeKey,
+            pinnedEndpointsResolved: true,
             pinnedMetricsEndpoint: instance.metricsEndpoint,
             pinnedControlEndpoint: instance.controlEndpoint
         )

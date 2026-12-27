@@ -112,9 +112,7 @@ public struct InstanceStore: Sendable {
         }
         do {
             let file = try JSONDecoder().decode(InstanceRegistryFile.self, from: data)
-            for inst in file.instances {
-                try inst.validate()
-            }
+            try validateRegistryIntegrity(file.instances)
             return file
         } catch let err as PiplyError {
             throw err
@@ -240,6 +238,58 @@ public struct InstanceStore: Sendable {
             file.revision += 1
             try writeFile(file)
             return removed
+        }
+    }
+
+    @discardableResult
+    public func updateIfRevision(
+        _ instance: InstanceDefinition,
+        expectedRevision: Int
+    ) throws -> InstanceRegistryFile {
+        try instance.validate()
+        return try FileLock.withLock(at: paths.registryLockURL) {
+            var file = try loadFile()
+            guard file.revision == expectedRevision else {
+                throw PiplyError(
+                    code: .requestConflict,
+                    message: "Registry changed concurrently (expected rev \(expectedRevision), got \(file.revision))."
+                )
+            }
+            guard let idx = file.instances.firstIndex(where: { $0.id == instance.id }) else {
+                throw PiplyError(code: .notFound, message: "Instance '\(instance.id)' no longer exists.")
+            }
+            let others = file.instances.filter { $0.id != instance.id }
+            try checkEndpointCollisions(candidate: instance, existing: others)
+            file.instances[idx] = instance
+            file.instances.sort { $0.id < $1.id }
+            file.revision += 1
+            try writeFile(file)
+            return file
+        }
+    }
+
+    func withRegistryTransaction<T>(
+        _ body: (inout InstanceRegistryFile, (InstanceRegistryFile) throws -> Void) throws -> T
+    ) throws -> T {
+        try FileLock.withLock(at: paths.registryLockURL) {
+            var file = try loadFile()
+            return try body(&file) { updated in
+                try validateRegistryIntegrity(updated.instances)
+                try writeFile(updated)
+            }
+        }
+    }
+
+    private func validateRegistryIntegrity(_ instances: [InstanceDefinition]) throws {
+        var seenIds: Set<String> = []
+        var checked: [InstanceDefinition] = []
+        for inst in instances {
+            try inst.validate()
+            if !seenIds.insert(inst.id).inserted {
+                throw PiplyError(code: .corruptData, message: "Duplicate instance ID '\(inst.id)' in instances.json.")
+            }
+            try checkEndpointCollisions(candidate: inst, existing: checked)
+            checked.append(inst)
         }
     }
 

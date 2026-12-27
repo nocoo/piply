@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 enum FakeSOCKS5Fixture {
-    private static let leafPython: String = {
+    static let leafPython: String = {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
         let py = "import os, subprocess; "
