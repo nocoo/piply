@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import PiplyCore
@@ -18,7 +19,12 @@ struct PiplyAppMain {
             let code = runHeadlessOwner(arguments: args, environment: env)
             Darwin.exit(code)
         }
-        print("piply \(PiplyVersion.current)")
+        MainActor.assumeIsolated {
+            let app = NSApplication.shared
+            let delegate = AppDelegate()
+            app.delegate = delegate
+            app.run()
+        }
     }
 
     private static func runHeadlessOwner(arguments: [String], environment: [String: String]) -> Int32 {
