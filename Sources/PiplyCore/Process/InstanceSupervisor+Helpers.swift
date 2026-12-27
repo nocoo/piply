@@ -399,8 +399,13 @@ extension InstanceSupervisor {
         }
     }
 
-    func commitDesiredStopped(instanceId: String, expectedStoppedGeneration: Int?) throws {
-        try instanceStore.withRegistryTransaction { file, persist in
+    func commitDesiredStopped(
+        instanceId: String,
+        expectedStoppedGeneration: Int?,
+        usingStore: InstanceStore? = nil
+    ) throws {
+        let store = usingStore ?? instanceStore
+        try store.withRegistryTransaction { file, persist in
             guard let idx = file.instances.firstIndex(where: { $0.id == instanceId }) else { return }
             try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
                 if let liveRec = try readPidState(instanceId: instanceId) {

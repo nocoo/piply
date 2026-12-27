@@ -16,12 +16,13 @@ public struct CLIContext: Sendable {
         ownerTag: String = "cli",
         supervisor: InstanceSupervisor? = nil,
         inspector: any ProcessInspecting = DarwinProcessInspector(),
+        writeLease: OwnerWriteLease? = nil,
         onStreamLine: (@Sendable (String) -> Void)? = nil
     ) {
         self.paths = paths
-        self.configStore = ConfigStore(paths: paths)
-        self.instanceStore = InstanceStore(paths: paths)
-        self.trustStore = TrustStore(paths: paths)
+        self.configStore = ConfigStore(paths: paths, writeLease: writeLease)
+        self.instanceStore = InstanceStore(paths: paths, writeLease: writeLease)
+        self.trustStore = TrustStore(paths: paths, writeLease: writeLease)
         let reg = PluginRegistry(paths: paths)
         self.registry = reg
         self.inspector = inspector
@@ -30,9 +31,13 @@ public struct CLIContext: Sendable {
             paths: paths,
             registry: reg,
             inspector: inspector,
-            ownerTag: ownerTag
+            ownerTag: ownerTag,
+            writeLease: writeLease
         )
-        self.capabilityEngine = CapabilityEngine(prover: DarwinPeerIdentityProver(inspector: inspector))
+        self.capabilityEngine = CapabilityEngine(
+            prover: DarwinPeerIdentityProver(inspector: inspector),
+            acceptanceStore: UpgradeAcceptanceStore(paths: paths)
+        )
     }
 }
 
@@ -74,6 +79,7 @@ public struct DiagnosticInstanceSnapshot: Sendable, Codable, Equatable {
     public let recordState: PidRecordState?
     public let pid: Int32?
     public let generation: Int?
+    public let launchId: String?
     public let owner: String?
     public let logSignal: LogSignalRule?
 
@@ -93,6 +99,7 @@ public struct DiagnosticInstanceSnapshot: Sendable, Codable, Equatable {
         self.recordState = snap.recordState
         self.pid = snap.pid
         self.generation = snap.generation
+        self.launchId = snap.launchId
         self.owner = snap.owner
         self.logSignal = snap.logSignal
     }
@@ -144,7 +151,8 @@ enum CLICommands {
         let caps = ctx.capabilityEngine.availableCapabilities(
             plugin: plugin,
             instance: inst,
-            hasVerifiedIdentity: hasIdent
+            hasVerifiedIdentity: hasIdent,
+            pinnedState: pinnedState
         )
         let raw = parsed.hasFlag("--raw")
         var telemetry: [String: CapabilityInvocationResult] = [:]

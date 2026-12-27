@@ -116,39 +116,33 @@ final class CapabilityHardeningTests: XCTestCase {
             controlEndpoint: .loopbackTCP(HostPort(host: "127.0.0.1", port: srv.port))
         )
         let engine = CapabilityEngine()
-        XCTAssertThrowsError(try engine.planExitSwitch(plugin: yamabiko, instance: extInst, exitName: "unknown")) {
+        let pinned = makeRunningState(instance: extInst, plugin: yamabiko, identity: myIdent)
+        let mutCtx = MutationExecutionContext(expectedIdentity: myIdent, pinnedState: pinned)
+        XCTAssertThrowsError(
+            try engine.planExitSwitch(plugin: yamabiko, instance: extInst, exitName: "unknown", pinnedState: pinned)
+        ) {
             XCTAssertEqual(($0 as? PiplyError)?.code, .invalidArgs)
         }
-        let plan = try engine.planExitSwitch(plugin: yamabiko, instance: extInst, exitName: "us2")
+        let plan = try engine.planExitSwitch(plugin: yamabiko, instance: extInst, exitName: "us2", pinnedState: pinned)
         XCTAssertTrue(plan.requiresExternalPersistenceConfirmation)
         XCTAssertThrowsError(try engine.executeExitSwitch(
-            plan: plan,
-            plugin: yamabiko,
-            instance: extInst,
-            confirmedExternalWrite: false,
-            expectedIdentity: myIdent
+            plan: plan, plugin: yamabiko, instance: extInst, confirmedExternalWrite: false, context: mutCtx
         ))
         let swRes = try engine.executeExitSwitch(
-            plan: plan,
-            plugin: yamabiko,
-            instance: extInst,
-            confirmedExternalWrite: true,
-            expectedIdentity: myIdent
+            plan: plan, plugin: yamabiko, instance: extInst, confirmedExternalWrite: true, context: mutCtx
         )
         XCTAssertTrue(swRes.drifts.contains { $0.kind == .reconcileMismatch })
 
-        let cutPlan = try engine.planFlowCut(plugin: yamabiko, instance: extInst, pattern: "example.com")
+        let cutPlan = try engine.planFlowCut(
+            plugin: yamabiko, instance: extInst, pattern: "example.com", pinnedState: pinned
+        )
         XCTAssertEqual(cutPlan.exactMatchCount, 1)
         XCTAssertEqual(cutPlan.suffixMatchCount, 1)
         XCTAssertEqual(cutPlan.totalMatchCount, 2)
         let roundTripped = try JSONDecoder().decode(FlowCutPlan.self, from: JSONEncoder().encode(cutPlan))
         XCTAssertEqual(roundTripped, cutPlan)
         let cutRes = try engine.executeFlowCut(
-            plan: cutPlan,
-            plugin: yamabiko,
-            instance: extInst,
-            confirmedGroupCut: true,
-            expectedIdentity: myIdent
+            plan: cutPlan, plugin: yamabiko, instance: extInst, confirmedGroupCut: true, context: mutCtx
         )
         XCTAssertEqual(cutRes.projected["closed"], .int(2))
     }
@@ -230,10 +224,10 @@ final class CapabilityHardeningTests: XCTestCase {
             socksEndpoint: HostPort(host: "127.0.0.1", port: 46209)
         )
         let engine = CapabilityEngine()
-        XCTAssertThrowsError(try engine.planExitSwitch(plugin: ssh, instance: inst, exitName: ""))
-        XCTAssertThrowsError(try engine.planExitSwitch(plugin: ssh, instance: inst, exitName: "us1"))
-        XCTAssertThrowsError(try engine.planFlowCut(plugin: ssh, instance: inst, pattern: ""))
-        XCTAssertThrowsError(try engine.planFlowCut(plugin: ssh, instance: inst, pattern: "a.com"))
+        XCTAssertThrowsError(try engine.planExitSwitch(plugin: ssh, instance: inst, exitName: "", pinnedState: nil))
+        XCTAssertThrowsError(try engine.planExitSwitch(plugin: ssh, instance: inst, exitName: "us1", pinnedState: nil))
+        XCTAssertThrowsError(try engine.planFlowCut(plugin: ssh, instance: inst, pattern: "", pinnedState: nil))
+        XCTAssertThrowsError(try engine.planFlowCut(plugin: ssh, instance: inst, pattern: "a.com", pinnedState: nil))
 
         let gen1 = makePidState(instanceId: "g1", sha: yamabiko.manifestSHA256, control: .unixSocket("/tmp/x.sock"))
         var gen2 = gen1
@@ -256,15 +250,12 @@ final class CapabilityHardeningTests: XCTestCase {
             requiresExternalPersistenceConfirmation: false,
             pinnedConfigMode: "template",
             pinnedGeneration: 1,
-            pinnedLaunchId: nil
+            pinnedLaunchId: "launch-1"
         )
+        let ctx1 = MutationExecutionContext(expectedIdentity: nil, pinnedState: gen1)
+        let ctx2 = MutationExecutionContext(expectedIdentity: nil, pinnedState: gen2)
         XCTAssertThrowsError(try engine.executeExitSwitch(
-            plan: swPlan,
-            plugin: plugin,
-            instance: inst,
-            confirmedExternalWrite: true,
-            expectedIdentity: nil,
-            pinnedState: gen2
+            plan: swPlan, plugin: plugin, instance: inst, confirmedExternalWrite: true, context: ctx2
         )) { XCTAssertEqual(($0 as? PiplyError)?.code, .requestConflict) }
         let cutPlan = FlowCutPlan(
             instanceId: "g1",
@@ -274,23 +265,13 @@ final class CapabilityHardeningTests: XCTestCase {
             matchedRows: [],
             scopeDescription: "scope",
             pinnedGeneration: 1,
-            pinnedLaunchId: nil
+            pinnedLaunchId: "launch-1"
         )
         XCTAssertThrowsError(try engine.executeFlowCut(
-            plan: cutPlan,
-            plugin: plugin,
-            instance: inst,
-            confirmedGroupCut: false,
-            expectedIdentity: nil,
-            pinnedState: gen1
+            plan: cutPlan, plugin: plugin, instance: inst, confirmedGroupCut: false, context: ctx1
         ))
         XCTAssertThrowsError(try engine.executeFlowCut(
-            plan: cutPlan,
-            plugin: plugin,
-            instance: inst,
-            confirmedGroupCut: true,
-            expectedIdentity: nil,
-            pinnedState: gen2
+            plan: cutPlan, plugin: plugin, instance: inst, confirmedGroupCut: true, context: ctx2
         )) { XCTAssertEqual(($0 as? PiplyError)?.code, .requestConflict) }
     }
 
@@ -387,8 +368,43 @@ private extension CapabilityHardeningTests {
             pluginSource: .builtIn,
             manifestSHA256: sha,
             startedAtEpochSec: 1,
+            launchId: "launch-1",
+            pinnedConfigMode: "template",
+            pinnedEndpointsResolved: true,
             pinnedMetricsEndpoint: nil,
             pinnedControlEndpoint: control
+        )
+    }
+
+    func makeRunningState(
+        instance: InstanceDefinition,
+        plugin: LoadedPlugin,
+        identity: ProcessIdentity
+    ) -> RuntimePidState {
+        RuntimePidState(
+            instanceId: instance.id,
+            state: .running,
+            operationId: "op-1",
+            generation: 1,
+            owner: "app",
+            pid: identity.pid,
+            pgid: identity.pgid,
+            sid: identity.sid,
+            uid: identity.uid,
+            executablePath: identity.executablePath,
+            expectedExecutablePath: identity.executablePath,
+            startTimeEpochUs: identity.startTimeEpochUs,
+            logPath: "/tmp/p.log",
+            logStartOffset: 0,
+            renderedConfigPath: nil,
+            pluginSource: plugin.source,
+            manifestSHA256: plugin.manifestSHA256,
+            startedAtEpochSec: 1,
+            launchId: "launch-1",
+            pinnedConfigMode: "externalConfig",
+            pinnedEndpointsResolved: true,
+            pinnedMetricsEndpoint: instance.metricsEndpoint,
+            pinnedControlEndpoint: instance.controlEndpoint
         )
     }
 }

@@ -25,9 +25,11 @@ private enum CorruptBackup {
 
 public struct ConfigStore: Sendable {
     public let paths: ConfigPaths
+    public let writeLease: OwnerWriteLease?
 
-    public init(paths: ConfigPaths) {
+    public init(paths: ConfigPaths, writeLease: OwnerWriteLease? = nil) {
         self.paths = paths
+        self.writeLease = writeLease
     }
 
     public func load() throws -> PiplyConfig {
@@ -59,6 +61,7 @@ public struct ConfigStore: Sendable {
     public func save(_ config: PiplyConfig) throws {
         try config.validate()
         try FileLock.withLock(at: paths.registryLockURL) {
+            try writeLease?.requireActive()
             try saveLocked(config)
         }
     }
@@ -66,6 +69,7 @@ public struct ConfigStore: Sendable {
     @discardableResult
     public func modify(_ transform: (inout PiplyConfig) throws -> Void) throws -> PiplyConfig {
         try FileLock.withLock(at: paths.registryLockURL) {
+            try writeLease?.requireActive()
             var config = try load()
             try transform(&config)
             try config.validate()
@@ -93,9 +97,11 @@ public struct ConfigStore: Sendable {
 
 public struct InstanceStore: Sendable {
     public let paths: ConfigPaths
+    public let writeLease: OwnerWriteLease?
 
-    public init(paths: ConfigPaths) {
+    public init(paths: ConfigPaths, writeLease: OwnerWriteLease? = nil) {
         self.paths = paths
+        self.writeLease = writeLease
     }
 
     public func loadFile() throws -> InstanceRegistryFile {
@@ -377,6 +383,7 @@ public struct InstanceStore: Sendable {
     }
 
     private func writeFile(_ file: InstanceRegistryFile) throws {
+        try writeLease?.requireActive()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(file)
@@ -386,9 +393,11 @@ public struct InstanceStore: Sendable {
 
 public struct TrustStore: Sendable {
     public let paths: ConfigPaths
+    public let writeLease: OwnerWriteLease?
 
-    public init(paths: ConfigPaths) {
+    public init(paths: ConfigPaths, writeLease: OwnerWriteLease? = nil) {
         self.paths = paths
+        self.writeLease = writeLease
     }
 
     public func load() throws -> TrustRegistryFile {
@@ -417,6 +426,7 @@ public struct TrustStore: Sendable {
 
     public func saveEntry(_ entry: PluginTrustEntry) throws {
         try FileLock.withLock(at: paths.registryLockURL) {
+            try writeLease?.requireActive()
             var file = try load()
             file.entries[entry.pluginId] = entry
             let encoder = JSONEncoder()

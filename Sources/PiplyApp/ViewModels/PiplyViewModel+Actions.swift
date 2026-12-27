@@ -294,7 +294,8 @@ extension PiplyViewModel {
             operationId: opId,
             policy: .explicitMutation,
             expectedIdentity: ident,
-            pinnedState: state
+            pinnedState: state,
+            mutationContext: .gracefulQuitWhileStopping
         )
         return res?.outcome == .applied
     }

@@ -7,8 +7,8 @@ public struct ExitSwitchPlan: Sendable, Equatable {
     public let candidateExits: [String]
     public let requiresExternalPersistenceConfirmation: Bool
     public let pinnedConfigMode: String
-    public let pinnedGeneration: Int?
-    public let pinnedLaunchId: String?
+    public let pinnedGeneration: Int
+    public let pinnedLaunchId: String
 }
 
 public struct FlowCutPreviewRow: Sendable, Codable, Equatable {
@@ -24,19 +24,38 @@ public struct FlowCutPlan: Sendable, Codable, Equatable {
     public let suffixMatchCount: Int
     public let matchedRows: [FlowCutPreviewRow]
     public let scopeDescription: String
-    public let pinnedGeneration: Int?
-    public let pinnedLaunchId: String?
+    public let pinnedGeneration: Int
+    public let pinnedLaunchId: String
 
     public var totalMatchCount: Int { exactMatchCount + suffixMatchCount }
 }
 
+public struct MutationExecutionContext: Sendable {
+    public let expectedIdentity: ProcessIdentity?
+    public let pinnedState: RuntimePidState?
+    public let instanceLockURL: URL?
+    public let reloadPinnedState: (@Sendable () throws -> RuntimePidState?)?
+
+    public init(
+        expectedIdentity: ProcessIdentity?,
+        pinnedState: RuntimePidState?,
+        instanceLockURL: URL? = nil,
+        reloadPinnedState: (@Sendable () throws -> RuntimePidState?)? = nil
+    ) {
+        self.expectedIdentity = expectedIdentity
+        self.pinnedState = pinnedState
+        self.instanceLockURL = instanceLockURL
+        self.reloadPinnedState = reloadPinnedState
+    }
+}
+
 public extension CapabilityEngine {
-    /// Centralized pre-flight for exit switching shared by CLI and UI (P1-14, R2-P1-08, R2-P1-09).
+    /// Centralized pre-flight for exit switching requiring complete running launch metadata (R3-P1-06).
     func planExitSwitch(
         plugin: LoadedPlugin,
         instance: InstanceDefinition,
         exitName: String,
-        pinnedState: RuntimePidState? = nil
+        pinnedState: RuntimePidState?
     ) throws -> ExitSwitchPlan {
         let trimmed = exitName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -48,15 +67,20 @@ public extension CapabilityEngine {
                 message: "Plugin '\(plugin.manifest.id)' does not support exit switching."
             )
         }
+        let verified = try requireCompleteRunningLaunch(
+            plugin: plugin,
+            instanceId: instance.id,
+            pinnedState: pinnedState
+        )
         let statusRes = try invoke(
             plugin: plugin,
             instance: instance,
             operationId: "telemetry.status",
             policy: .passiveOnly,
-            pinnedState: pinnedState
+            pinnedState: verified.state
         )
         guard statusRes.outcome == .ok,
-              !statusRes.drifts.contains(where: { $0.kind == .invalidPayload }),
+              statusRes.drifts.isEmpty,
               let candidates = statusRes.projected["exits"]?.stringArray(at: []),
               !candidates.isEmpty else {
             throw PiplyError(
@@ -71,58 +95,238 @@ public extension CapabilityEngine {
             )
         }
         let currentActive = statusRes.projected["activeExit"]?.string(at: [])
-        let effectiveMode = pinnedState?.pinnedConfigMode ?? instance.configSource.modeKey
-        let needsExternalConfirm = op.mayPersistExternalConfig == true && effectiveMode == "externalConfig"
+        let needsExternalConfirm = op.mayPersistExternalConfig == true && verified.configMode == "externalConfig"
         return ExitSwitchPlan(
             instanceId: instance.id,
             exitName: trimmed,
             currentActiveExit: currentActive,
             candidateExits: candidates,
             requiresExternalPersistenceConfirmation: needsExternalConfirm,
-            pinnedConfigMode: effectiveMode,
-            pinnedGeneration: pinnedState?.generation,
-            pinnedLaunchId: pinnedState?.launchId
+            pinnedConfigMode: verified.configMode,
+            pinnedGeneration: verified.state.generation,
+            pinnedLaunchId: verified.launchId
         )
     }
 
-    /// Executes a planned exit switch bound to exact launch identity & verifies reconciled activeExit (R2-P1-08/09).
+    /// Executes a planned exit switch serialized under instance lock and bound to exact running launch (R3-P1-06).
     func executeExitSwitch(
         plan: ExitSwitchPlan,
         plugin: LoadedPlugin,
         instance: InstanceDefinition,
         confirmedExternalWrite: Bool,
-        expectedIdentity: ProcessIdentity?,
-        pinnedState: RuntimePidState? = nil
+        context: MutationExecutionContext
     ) throws -> CapabilityInvocationResult {
         if plan.requiresExternalPersistenceConfirmation && !confirmedExternalWrite {
             let msg = "Switching exits on an externalConfig instance may persist to disk; confirmation required."
             throw PiplyError(code: .invalidArgs, message: msg)
         }
-        try verifyPinnedLaunchBinding(
-            plannedGeneration: plan.pinnedGeneration,
-            plannedLaunchId: plan.pinnedLaunchId,
-            currentPinned: pinnedState
-        )
-        let raw = try invoke(
+        let runWrite: () throws -> CapabilityInvocationResult = {
+            let livePinned = try context.reloadPinnedState?() ?? context.pinnedState
+            try self.verifyPinnedLaunchBinding(
+                instanceId: plan.instanceId,
+                plannedGeneration: plan.pinnedGeneration,
+                plannedLaunchId: plan.pinnedLaunchId,
+                plannedConfigMode: plan.pinnedConfigMode,
+                currentPinned: livePinned
+            )
+            return try self.invoke(
+                plugin: plugin,
+                instance: instance,
+                operationId: "exits.select",
+                inputs: ["exitName": plan.exitName],
+                policy: .explicitMutation,
+                expectedIdentity: context.expectedIdentity,
+                pinnedState: livePinned
+            ) {
+                let checkPinned = try context.reloadPinnedState?() ?? livePinned
+                try self.verifyPinnedLaunchBinding(
+                    instanceId: plan.instanceId,
+                    plannedGeneration: plan.pinnedGeneration,
+                    plannedLaunchId: plan.pinnedLaunchId,
+                    plannedConfigMode: plan.pinnedConfigMode,
+                    currentPinned: checkPinned
+                )
+            }
+        }
+        let raw = try context.instanceLockURL.map { try FileLock.withLock(at: $0, body: runWrite) } ?? runWrite()
+        return reconcileSwitchResult(raw: raw, expectedExit: plan.exitName)
+    }
+
+    /// Requires a complete, drift-free flows.list read with usable host names on every row (R3-P1-06/07).
+    func planFlowCut(
+        plugin: LoadedPlugin,
+        instance: InstanceDefinition,
+        pattern: String,
+        pinnedState: RuntimePidState?
+    ) throws -> FlowCutPlan {
+        let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw PiplyError(code: .invalidArgs, message: "Flow cut pattern must not be empty.")
+        }
+        guard let op = plugin.manifest.operation(id: "flows.cutByName"), op.supported else {
+            throw PiplyError(
+                code: .capabilityUnsupported,
+                message: "Plugin '\(plugin.manifest.id)' does not support cutting flows by name."
+            )
+        }
+        let verified = try requireCompleteRunningLaunch(
             plugin: plugin,
-            instance: instance,
-            operationId: "exits.select",
-            inputs: ["exitName": plan.exitName],
-            policy: .explicitMutation,
-            expectedIdentity: expectedIdentity,
+            instanceId: instance.id,
             pinnedState: pinnedState
         )
+        let listRes = try invoke(
+            plugin: plugin,
+            instance: instance,
+            operationId: "flows.list",
+            policy: .passiveOnly,
+            pinnedState: verified.state
+        )
+        if listRes.outcome == .unsupported {
+            throw PiplyError(
+                code: .capabilityUnsupported,
+                message: "Flow listing is disabled on this endpoint; cannot preview group cut."
+            )
+        }
+        guard listRes.outcome == .ok,
+              listRes.drifts.isEmpty,
+              case let .array(items) = listRes.projected["flows"] else {
+            throw PiplyError(
+                code: .runtimeError,
+                message: "Flow list was incomplete or had schema drifts; cannot compute reliable group cut preview."
+            )
+        }
+        let matched = try matchFlowPreviewRowsStrict(items: items, pattern: trimmed)
+        var scope = "Closes all active flows matching exact host name or dot-prefixed subdomain suffix (.\(trimmed))."
+        if let explicitScope = op.matchScopeDescription { scope = explicitScope }
+        return FlowCutPlan(
+            instanceId: instance.id,
+            pattern: trimmed,
+            exactMatchCount: matched.exactCount,
+            suffixMatchCount: matched.suffixCount,
+            matchedRows: matched.rows,
+            scopeDescription: scope,
+            pinnedGeneration: verified.state.generation,
+            pinnedLaunchId: verified.launchId
+        )
+    }
+
+    func executeFlowCut(
+        plan: FlowCutPlan,
+        plugin: LoadedPlugin,
+        instance: InstanceDefinition,
+        confirmedGroupCut: Bool,
+        context: MutationExecutionContext
+    ) throws -> CapabilityInvocationResult {
+        guard confirmedGroupCut else {
+            let counts = "\(plan.exactMatchCount) exact, \(plan.suffixMatchCount) suffix"
+            throw PiplyError(
+                code: .invalidArgs,
+                message: "Group flow cut for '\(plan.pattern)' (\(counts)) requires confirmation."
+            )
+        }
+        let runWrite: () throws -> CapabilityInvocationResult = {
+            let livePinned = try context.reloadPinnedState?() ?? context.pinnedState
+            try self.verifyPinnedLaunchBinding(
+                instanceId: plan.instanceId,
+                plannedGeneration: plan.pinnedGeneration,
+                plannedLaunchId: plan.pinnedLaunchId,
+                plannedConfigMode: nil,
+                currentPinned: livePinned
+            )
+            return try self.invoke(
+                plugin: plugin,
+                instance: instance,
+                operationId: "flows.cutByName",
+                inputs: ["name": plan.pattern],
+                policy: .explicitMutation,
+                expectedIdentity: context.expectedIdentity,
+                pinnedState: livePinned
+            ) {
+                let checkPinned = try context.reloadPinnedState?() ?? livePinned
+                try self.verifyPinnedLaunchBinding(
+                    instanceId: plan.instanceId,
+                    plannedGeneration: plan.pinnedGeneration,
+                    plannedLaunchId: plan.pinnedLaunchId,
+                    plannedConfigMode: nil,
+                    currentPinned: checkPinned
+                )
+            }
+        }
+        let raw = try context.instanceLockURL.map { try FileLock.withLock(at: $0, body: runWrite) } ?? runWrite()
+        return finalizeFlowCutResult(raw: raw)
+    }
+}
+
+private extension CapabilityEngine {
+    struct VerifiedRunningLaunch {
+        let state: RuntimePidState
+        let launchId: String
+        let configMode: String
+    }
+
+    func requireCompleteRunningLaunch(
+        plugin: LoadedPlugin,
+        instanceId: String,
+        pinnedState: RuntimePidState?
+    ) throws -> VerifiedRunningLaunch {
+        try verifyCompleteLaunchForMutation(
+            plugin: plugin,
+            instanceId: instanceId,
+            pinnedState: pinnedState,
+            mutationContext: .runningMutation
+        )
+        guard let state = pinnedState,
+              let launchId = state.launchId,
+              let mode = state.pinnedConfigMode else {
+            throw PiplyError(code: .requestConflict, message: "Incomplete running launch record; restart required.")
+        }
+        return VerifiedRunningLaunch(state: state, launchId: launchId, configMode: mode)
+    }
+
+    func verifyPinnedLaunchBinding(
+        instanceId: String,
+        plannedGeneration: Int,
+        plannedLaunchId: String,
+        plannedConfigMode: String?,
+        currentPinned: RuntimePidState?
+    ) throws {
+        guard let currentPinned,
+              currentPinned.instanceId == instanceId,
+              currentPinned.state == .running else {
+            throw PiplyError(
+                code: .requestConflict,
+                message: "Running launch for '\(instanceId)' is no longer active; re-plan required."
+            )
+        }
+        guard currentPinned.generation == plannedGeneration,
+              currentPinned.launchId == plannedLaunchId,
+              currentPinned.pinnedEndpointsResolved == true,
+              let liveMode = currentPinned.pinnedConfigMode else {
+            throw PiplyError(
+                code: .requestConflict,
+                message: "Running launch generation or identity changed before execution; re-plan required."
+            )
+        }
+        if let plannedConfigMode, liveMode != plannedConfigMode {
+            throw PiplyError(
+                code: .requestConflict,
+                message: "Effective launch persistence policy changed before execution; re-plan required."
+            )
+        }
+    }
+
+    func reconcileSwitchResult(raw: CapabilityInvocationResult, expectedExit: String) -> CapabilityInvocationResult {
         var drifts = raw.drifts
         if raw.outcome == .applied {
             let observed = raw.reconciled?["activeExit"]?.string(at: [])
-            if observed != plan.exitName {
+            if observed != expectedExit {
                 var obsLabel = "unavailable"
                 if let obs = observed { obsLabel = obs }
                 drifts.append(ContractDrift(
                     operationId: raw.operationId,
                     fieldKey: "activeExit",
                     kind: .reconcileMismatch,
-                    detail: "Expected active exit '\(plan.exitName)' after switch, observed '\(obsLabel)'."
+                    detail: "Expected active exit '\(expectedExit)' after switch, observed '\(obsLabel)'."
                 ))
             }
         }
@@ -140,88 +344,7 @@ public extension CapabilityEngine {
         )
     }
 
-    /// Requires a valid, successful flows.list read to compute exact + suffix match preview (R2-P1-09).
-    func planFlowCut(
-        plugin: LoadedPlugin,
-        instance: InstanceDefinition,
-        pattern: String,
-        pinnedState: RuntimePidState? = nil
-    ) throws -> FlowCutPlan {
-        let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            throw PiplyError(code: .invalidArgs, message: "Flow cut pattern must not be empty.")
-        }
-        guard let op = plugin.manifest.operation(id: "flows.cutByName"), op.supported else {
-            throw PiplyError(
-                code: .capabilityUnsupported,
-                message: "Plugin '\(plugin.manifest.id)' does not support cutting flows by name."
-            )
-        }
-        let listRes = try invoke(
-            plugin: plugin,
-            instance: instance,
-            operationId: "flows.list",
-            policy: .passiveOnly,
-            pinnedState: pinnedState
-        )
-        if listRes.outcome == .unsupported {
-            throw PiplyError(
-                code: .capabilityUnsupported,
-                message: "Flow listing is disabled on this endpoint; cannot preview group cut."
-            )
-        }
-        guard listRes.outcome == .ok,
-              !listRes.drifts.contains(where: { $0.kind == .invalidPayload }),
-              case let .array(items) = listRes.projected["flows"] else {
-            throw PiplyError(
-                code: .runtimeError,
-                message: "Unable to read active flows before group cut (outcome: \(listRes.outcome.rawValue))."
-            )
-        }
-        let matched = matchFlowPreviewRows(items: items, pattern: trimmed)
-        var scope = "Closes all active flows matching exact host name or dot-prefixed subdomain suffix (.\(trimmed))."
-        if let explicitScope = op.matchScopeDescription { scope = explicitScope }
-        return FlowCutPlan(
-            instanceId: instance.id,
-            pattern: trimmed,
-            exactMatchCount: matched.exactCount,
-            suffixMatchCount: matched.suffixCount,
-            matchedRows: matched.rows,
-            scopeDescription: scope,
-            pinnedGeneration: pinnedState?.generation,
-            pinnedLaunchId: pinnedState?.launchId
-        )
-    }
-
-    func executeFlowCut(
-        plan: FlowCutPlan,
-        plugin: LoadedPlugin,
-        instance: InstanceDefinition,
-        confirmedGroupCut: Bool,
-        expectedIdentity: ProcessIdentity?,
-        pinnedState: RuntimePidState? = nil
-    ) throws -> CapabilityInvocationResult {
-        guard confirmedGroupCut else {
-            let counts = "\(plan.exactMatchCount) exact, \(plan.suffixMatchCount) suffix"
-            throw PiplyError(
-                code: .invalidArgs,
-                message: "Group flow cut for '\(plan.pattern)' (\(counts)) requires confirmation."
-            )
-        }
-        try verifyPinnedLaunchBinding(
-            plannedGeneration: plan.pinnedGeneration,
-            plannedLaunchId: plan.pinnedLaunchId,
-            currentPinned: pinnedState
-        )
-        let raw = try invoke(
-            plugin: plugin,
-            instance: instance,
-            operationId: "flows.cutByName",
-            inputs: ["name": plan.pattern],
-            policy: .explicitMutation,
-            expectedIdentity: expectedIdentity,
-            pinnedState: pinnedState
-        )
+    func finalizeFlowCutResult(raw: CapabilityInvocationResult) -> CapabilityInvocationResult {
         var drifts = raw.drifts
         if raw.outcome == .applied && raw.projected["closed"]?.int(at: []) == nil {
             drifts.append(ContractDrift(
@@ -244,37 +367,6 @@ public extension CapabilityEngine {
             reconciled: raw.reconciled
         )
     }
-}
-
-private extension CapabilityEngine {
-    func verifyPinnedLaunchBinding(
-        plannedGeneration: Int?,
-        plannedLaunchId: String?,
-        currentPinned: RuntimePidState?
-    ) throws {
-        if let plannedGen = plannedGeneration {
-            guard let currentPinned else {
-                throw PiplyError(
-                    code: .requestConflict,
-                    message: "Running generation \(plannedGen) is no longer active; restart or re-plan."
-                )
-            }
-            guard currentPinned.generation == plannedGen else {
-                throw PiplyError(
-                    code: .requestConflict,
-                    message: "Instance generation changed from \(plannedGen) to \(currentPinned.generation)."
-                )
-            }
-        }
-        if let plannedId = plannedLaunchId {
-            guard currentPinned?.launchId == plannedId else {
-                throw PiplyError(
-                    code: .requestConflict,
-                    message: "Running launch identity changed before execution; re-plan required."
-                )
-            }
-        }
-    }
 
     struct MatchedFlowsPreview {
         let exactCount: Int
@@ -282,16 +374,21 @@ private extension CapabilityEngine {
         let rows: [FlowCutPreviewRow]
     }
 
-    func matchFlowPreviewRows(items: [JSONValue], pattern: String) -> MatchedFlowsPreview {
+    func matchFlowPreviewRowsStrict(items: [JSONValue], pattern: String) throws -> MatchedFlowsPreview {
         let lowerPat = pattern.lowercased()
         let suffix = "." + lowerPat
         var exactCount = 0
         var suffixCount = 0
         var rows: [FlowCutPreviewRow] = []
         for item in items {
-            guard case let .object(dict) = item else { continue }
-            var host = ""
-            if let nameVal = dict["name"]?.string(at: []) { host = nameVal }
+            guard case let .object(dict) = item,
+                  let host = dict["name"]?.string(at: []),
+                  !host.isEmpty else {
+                throw PiplyError(
+                    code: .runtimeError,
+                    message: "Flow list contained an entry missing a valid string 'name'; refusing zero-match preview."
+                )
+            }
             let lowerHost = host.lowercased()
             var rowId = "-"
             if let idVal = dict["id"]?.string(at: []) { rowId = idVal }

@@ -20,7 +20,7 @@ extension PiplyViewModel {
                     return
                 }
                 let plugin = try reg.loadPlugin(id: inst.pluginId)
-                let pinned = try? sup.readPidState(instanceId: instanceId)
+                let pinned = try sup.readPidState(instanceId: instanceId)
                 let plan = try engine.planExitSwitch(
                     plugin: plugin,
                     instance: inst,
@@ -53,6 +53,7 @@ extension PiplyViewModel {
         let sup = supervisor
         let insp = inspector
         let engine = capabilityEngine
+        let lockURL = paths.instanceLockURL(for: plan.instanceId)
         busyInstanceIds.insert(plan.instanceId)
         runOnWorkQueue { [weak self] in
             let result: Result<CapabilityInvocationResult, Error>
@@ -61,15 +62,19 @@ extension PiplyViewModel {
                     throw PiplyError(code: .notFound, message: "Instance '\(plan.instanceId)' not found.")
                 }
                 let plugin = try reg.loadPlugin(id: inst.pluginId)
-                let pinned = try? sup.readPidState(instanceId: plan.instanceId)
+                let pinned = try sup.readPidState(instanceId: plan.instanceId)
                 let ident = Self.liveVerifiedIdentity(sup: sup, insp: insp, id: plan.instanceId)
+                let mutCtx = MutationExecutionContext(
+                    expectedIdentity: ident,
+                    pinnedState: pinned,
+                    instanceLockURL: lockURL
+                ) { try sup.readPidState(instanceId: plan.instanceId) }
                 let res = try engine.executeExitSwitch(
                     plan: plan,
                     plugin: plugin,
                     instance: inst,
                     confirmedExternalWrite: confirmedExternalWrite,
-                    expectedIdentity: ident,
-                    pinnedState: pinned
+                    context: mutCtx
                 )
                 result = .success(res)
             } catch {
@@ -101,12 +106,15 @@ extension PiplyViewModel {
                 )
                 Task { @MainActor in
                     guard let self, self.isUIVisible, self.visibilityEpoch == epoch else { return }
+                    let badDrift = res.drifts.contains {
+                        $0.kind == .invalidPayload || $0.kind == .typeMismatch || $0.kind == .missingRequired
+                    }
                     if res.outcome == .unsupported {
                         self.flowsByInstance[instanceId] = []
                         self.flowsErrorByInstance[instanceId] = "Flow tracking is disabled on this endpoint."
-                    } else if res.outcome == .rejected || res.drifts.contains(where: { $0.kind == .invalidPayload }) {
+                    } else if res.outcome == .rejected || badDrift {
                         let code = res.statusCode ?? 0
-                        self.flowsErrorByInstance[instanceId] = "Invalid or rejected flow list (HTTP \(code))."
+                        self.flowsErrorByInstance[instanceId] = "Invalid or malformed flow list (HTTP \(code))."
                     } else if let flows = res.projected["flows"]?.array(at: []) {
                         self.flowsErrorByInstance[instanceId] = nil
                         self.flowsByInstance[instanceId] = flows
@@ -132,7 +140,7 @@ extension PiplyViewModel {
             do {
                 guard let inst = try store.get(id: instanceId) else { return }
                 let plugin = try reg.loadPlugin(id: inst.pluginId)
-                let pinned = try? sup.readPidState(instanceId: instanceId)
+                let pinned = try sup.readPidState(instanceId: instanceId)
                 let plan = try engine.planFlowCut(
                     plugin: plugin,
                     instance: inst,
@@ -157,6 +165,7 @@ extension PiplyViewModel {
         let sup = supervisor
         let insp = inspector
         let engine = capabilityEngine
+        let lockURL = paths.instanceLockURL(for: plan.instanceId)
         busyInstanceIds.insert(plan.instanceId)
         runOnWorkQueue { [weak self] in
             let result: Result<CapabilityInvocationResult, Error>
@@ -165,15 +174,19 @@ extension PiplyViewModel {
                     throw PiplyError(code: .notFound, message: "Instance '\(plan.instanceId)' not found.")
                 }
                 let plugin = try reg.loadPlugin(id: inst.pluginId)
-                let pinned = try? sup.readPidState(instanceId: plan.instanceId)
+                let pinned = try sup.readPidState(instanceId: plan.instanceId)
                 let ident = Self.liveVerifiedIdentity(sup: sup, insp: insp, id: plan.instanceId)
+                let mutCtx = MutationExecutionContext(
+                    expectedIdentity: ident,
+                    pinnedState: pinned,
+                    instanceLockURL: lockURL
+                ) { try sup.readPidState(instanceId: plan.instanceId) }
                 let res = try engine.executeFlowCut(
                     plan: plan,
                     plugin: plugin,
                     instance: inst,
                     confirmedGroupCut: true,
-                    expectedIdentity: ident,
-                    pinnedState: pinned
+                    context: mutCtx
                 )
                 result = .success(res)
             } catch {

@@ -7,6 +7,7 @@ public struct InstanceRuntimeSnapshot: Sendable, Codable, Equatable {
     public let recordState: PidRecordState?
     public let pid: Int32?
     public let generation: Int?
+    public let launchId: String?
     public let owner: String?
     public let logSignal: LogSignalRule?
 
@@ -16,6 +17,7 @@ public struct InstanceRuntimeSnapshot: Sendable, Codable, Equatable {
         recordState: PidRecordState? = nil,
         pid: Int32? = nil,
         generation: Int? = nil,
+        launchId: String? = nil,
         owner: String? = nil,
         logSignal: LogSignalRule? = nil
     ) {
@@ -24,6 +26,7 @@ public struct InstanceRuntimeSnapshot: Sendable, Codable, Equatable {
         self.recordState = recordState
         self.pid = pid
         self.generation = generation
+        self.launchId = launchId
         self.owner = owner
         self.logSignal = logSignal
     }
@@ -33,6 +36,7 @@ public final class InstanceSupervisor: @unchecked Sendable {
     public let paths: ConfigPaths
     let registry: PluginRegistry
     let instanceStore: InstanceStore
+    let shutdownStore: InstanceStore
     let launchBuilder: InstanceLaunchBuilder
     let spawner: GatedSpawner
     let inspector: any ProcessInspecting
@@ -62,11 +66,13 @@ public final class InstanceSupervisor: @unchecked Sendable {
         ownerTag: String = "cli",
         readinessTimeoutOverrideSec: Double? = nil,
         clock: @escaping @Sendable () -> Double = { Date().timeIntervalSince1970 },
-        enableAutoRetry: Bool = true
+        enableAutoRetry: Bool = true,
+        writeLease: OwnerWriteLease? = nil
     ) {
         self.paths = paths
         self.registry = registry ?? PluginRegistry(paths: paths)
-        self.instanceStore = InstanceStore(paths: paths)
+        self.instanceStore = InstanceStore(paths: paths, writeLease: writeLease)
+        self.shutdownStore = InstanceStore(paths: paths)
         self.launchBuilder = InstanceLaunchBuilder(paths: paths, ownerTag: ownerTag)
         self.spawner = GatedSpawner()
         self.inspector = inspector
@@ -247,7 +253,7 @@ public final class InstanceSupervisor: @unchecked Sendable {
         var residuals: [String] = []
         let instances: [InstanceDefinition]
         do {
-            instances = try instanceStore.list()
+            instances = try shutdownStore.list()
         } catch {
             residuals.append("instances.list: \(error)")
             return residuals
@@ -255,9 +261,17 @@ public final class InstanceSupervisor: @unchecked Sendable {
         if policy == .stop || policy == .ask {
             for inst in instances {
                 do {
-                    try stop(instanceId: inst.id, timeoutSec: 3) { state in
-                        gracefulControlQuit?(inst, state) ?? false
+                    invalidateRetry(instanceId: inst.id)
+                    let stoppedGen = try FileLock.withLock(at: paths.instanceLockURL(for: inst.id)) {
+                        try stopLocked(instanceId: inst.id, timeoutSec: 3) { state in
+                            gracefulControlQuit?(inst, state) ?? false
+                        }
                     }
+                    try commitDesiredStopped(
+                        instanceId: inst.id,
+                        expectedStoppedGeneration: stoppedGen,
+                        usingStore: shutdownStore
+                    )
                 } catch {
                     residuals.append("\(inst.id): \(error)")
                 }

@@ -103,13 +103,13 @@ final class CapabilityRound2Tests: XCTestCase {
 
         let recreated = makePinnedState(plugin: yamabiko, launchId: "launch-b", controlPort: server.port)
         for badPinned in [recreated as RuntimePidState?, nil] {
+            let ctx = MutationExecutionContext(expectedIdentity: pinnedExt.identity, pinnedState: badPinned)
             XCTAssertThrowsError(try engine.executeExitSwitch(
                 plan: plan,
                 plugin: yamabiko,
                 instance: editedInst,
                 confirmedExternalWrite: true,
-                expectedIdentity: pinnedExt.identity,
-                pinnedState: badPinned
+                context: ctx
             )) { err in
                 XCTAssertEqual((err as? PiplyError)?.code, .requestConflict)
             }
@@ -143,22 +143,28 @@ final class CapabilityRound2Tests: XCTestCase {
             controlEndpoint: .loopbackTCP(HostPort(host: "127.0.0.1", port: server.port))
         )
         let engine = CapabilityEngine(prover: AlwaysPassProver())
+        let pinnedPre = makePinnedState(
+            instanceId: "pre1", plugin: yamabiko, launchId: "pre-launch-1", controlPort: server.port
+        )
         let statusRes = try engine.invoke(
             plugin: yamabiko, instance: inst, operationId: "telemetry.status", policy: .passiveOnly
         )
         XCTAssertEqual(statusRes.outcome, .rejected)
-        XCTAssertThrowsError(try engine.planExitSwitch(plugin: yamabiko, instance: inst, exitName: "us1"))
-        XCTAssertThrowsError(try engine.planFlowCut(plugin: yamabiko, instance: inst, pattern: "example.com")) { err in
+        XCTAssertThrowsError(
+            try engine.planExitSwitch(plugin: yamabiko, instance: inst, exitName: "us1", pinnedState: pinnedPre)
+        )
+        XCTAssertThrowsError(
+            try engine.planFlowCut(plugin: yamabiko, instance: inst, pattern: "example.com", pinnedState: pinnedPre)
+        ) { err in
             XCTAssertEqual((err as? PiplyError)?.code, .capabilityUnsupported)
         }
         let manualPlan = makeManualFlowCutPlan()
-        let ident = ProcessIdentity(pid: 1, pgid: 1, sid: 1, uid: getuid(), startTimeEpochUs: 1, executablePath: "/x")
         let cutRes = try engine.executeFlowCut(
             plan: manualPlan,
             plugin: yamabiko,
             instance: inst,
             confirmedGroupCut: true,
-            expectedIdentity: ident
+            context: MutationExecutionContext(expectedIdentity: pinnedPre.identity, pinnedState: pinnedPre)
         )
         XCTAssertTrue(cutRes.drifts.contains { $0.fieldKey == "closed" && $0.kind == .missingRequired })
     }
@@ -240,6 +246,7 @@ private extension CapabilityRound2Tests {
             controlEndpoint: .loopbackTCP(HostPort(host: "127.0.0.1", port: srv.port))
         )
         try InstanceStore(paths: paths).create(inst)
+        try stageRunningCutFixture(paths: paths, inst: inst, yamabiko: yamabiko)
         let previewJSON = CLIRouter.execute(
             arguments: ["cut-flows", "cutcli", "--name", "example.com", "--json", "--config-dir", paths.rootURL.path]
         )
@@ -252,14 +259,17 @@ private extension CapabilityRound2Tests {
         )
         XCTAssertEqual(previewPlain.exitCode, PiplyErrorCode.invalidArgs.exitCode)
         XCTAssertTrue(previewPlain.stderr.contains("api.example.com"))
-        try assertCLICutFlowsMissingClosedReturnsIndeterminate(paths: paths, inst: inst, yamabiko: yamabiko)
+        let ownerCtx = CLIContext(paths: paths)
+        let appliedMissing = CLIRouter.execute(
+            arguments: ["cut-flows", inst.id, "--name", "example.com", "--yes", "--json"],
+            isOwnerServer: true,
+            ownerContext: ownerCtx
+        )
+        XCTAssertEqual(appliedMissing.exitCode, PiplyErrorCode.indeterminate.exitCode)
+        XCTAssertTrue(appliedMissing.stdout.contains("INDETERMINATE"))
     }
 
-    func assertCLICutFlowsMissingClosedReturnsIndeterminate(
-        paths: ConfigPaths,
-        inst: InstanceDefinition,
-        yamabiko: LoadedPlugin
-    ) throws {
+    func stageRunningCutFixture(paths: ConfigPaths, inst: InstanceDefinition, yamabiko: LoadedPlugin) throws {
         let myId = try XCTUnwrap(DarwinProcessInspector().liveIdentity(pid: getpid()))
         let pidState = RuntimePidState(
             instanceId: inst.id,
@@ -287,14 +297,17 @@ private extension CapabilityRound2Tests {
             pinnedControlEndpoint: inst.controlEndpoint
         )
         try AtomicFileWriter.writePrivate(try JSONEncoder().encode(pidState), to: paths.pidStateURL(for: inst.id))
-        let ownerCtx = CLIContext(paths: paths)
-        let appliedMissing = CLIRouter.execute(
-            arguments: ["cut-flows", inst.id, "--name", "example.com", "--yes", "--json"],
-            isOwnerServer: true,
-            ownerContext: ownerCtx
-        )
-        XCTAssertEqual(appliedMissing.exitCode, PiplyErrorCode.indeterminate.exitCode)
-        XCTAssertTrue(appliedMissing.stdout.contains("INDETERMINATE"))
+        let binSHA = try XCTUnwrap(UpgradeAcceptanceStore.fileSHA256Hex(atPath: myId.executablePath))
+        try UpgradeAcceptanceStore(paths: paths).saveReceipt(UpgradeAcceptanceReceipt(
+            pluginId: "yamabiko",
+            candidatePath: myId.executablePath,
+            candidateSHA256: binSHA,
+            manifestSHA256: yamabiko.manifestSHA256,
+            wireVersion: "5",
+            versionHeader: "yamabiko 0.9 (wire=5)",
+            launchId: "cli-cut-1",
+            generation: 1
+        ))
     }
     func makeManualFlowCutPlan() -> FlowCutPlan {
         FlowCutPlan(
@@ -304,8 +317,8 @@ private extension CapabilityRound2Tests {
             suffixMatchCount: 0,
             matchedRows: [],
             scopeDescription: "scope",
-            pinnedGeneration: nil,
-            pinnedLaunchId: nil
+            pinnedGeneration: 1,
+            pinnedLaunchId: "pre-launch-1"
         )
     }
 
@@ -368,9 +381,14 @@ private extension CapabilityRound2Tests {
         return try JSONDecoder().decode(PluginOperationSpec.self, from: Data(json.utf8))
     }
 
-    func makePinnedState(plugin: LoadedPlugin, launchId: String, controlPort: Int?) -> RuntimePidState {
+    func makePinnedState(
+        instanceId: String = "pin1",
+        plugin: LoadedPlugin,
+        launchId: String,
+        controlPort: Int?
+    ) -> RuntimePidState {
         RuntimePidState(
-            instanceId: "pin1",
+            instanceId: instanceId,
             state: .running,
             operationId: "op1",
             generation: 1,

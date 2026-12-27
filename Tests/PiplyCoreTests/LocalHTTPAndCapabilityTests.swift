@@ -201,6 +201,7 @@ final class LocalHTTPAndCapabilityTests: XCTestCase {
         let controlServer = try makeMutationControlServer()
         defer { controlServer.close() }
         let inst = makeYamabikoInstance(id: "y2", socksPort: 46002, metricsPort: nil, controlPort: controlServer.port)
+        let pinned = makeRunningPidState(instance: inst, plugin: plugin, identity: myIdent)
         let engine = CapabilityEngine()
         let sw = try engine.invoke(
             plugin: plugin,
@@ -208,7 +209,8 @@ final class LocalHTTPAndCapabilityTests: XCTestCase {
             operationId: "exits.select",
             inputs: ["exitName": "us 2"],
             policy: .explicitMutation,
-            expectedIdentity: myIdent
+            expectedIdentity: myIdent,
+            pinnedState: pinned
         )
         XCTAssertEqual(sw.outcome, .pendingRestart)
         XCTAssertEqual(sw.reconciled?["activeExit"], .string("us1"))
@@ -221,7 +223,8 @@ final class LocalHTTPAndCapabilityTests: XCTestCase {
             operationId: "flows.cutByName",
             inputs: ["name": ""],
             policy: .explicitMutation,
-            expectedIdentity: myIdent
+            expectedIdentity: myIdent,
+            pinnedState: pinned
         )) { err in XCTAssertEqual((err as? PiplyError)?.code, .invalidArgs) }
 
         let cut = try engine.invoke(
@@ -230,7 +233,8 @@ final class LocalHTTPAndCapabilityTests: XCTestCase {
             operationId: "flows.cutByName",
             inputs: ["name": "example.com"],
             policy: .explicitMutation,
-            expectedIdentity: myIdent
+            expectedIdentity: myIdent,
+            pinnedState: pinned
         )
         XCTAssertEqual(cut.outcome, .applied)
         XCTAssertEqual(cut.projected["closed"], .int(3))
@@ -239,7 +243,9 @@ final class LocalHTTPAndCapabilityTests: XCTestCase {
             instance: inst,
             operationId: "lifecycle.gracefulQuit",
             policy: .explicitMutation,
-            expectedIdentity: myIdent
+            expectedIdentity: myIdent,
+            pinnedState: pinned,
+            mutationContext: .gracefulQuitWhileStopping
         )
         XCTAssertEqual(quit.outcome, .applied)
     }
@@ -263,13 +269,15 @@ final class LocalHTTPAndCapabilityTests: XCTestCase {
             controlEndpoint: .loopbackTCP(HostPort(host: "127.0.0.1", port: srv.port))
         )
         let myIdent = try XCTUnwrap(DarwinProcessInspector().liveIdentity(pid: getpid()))
+        let pinned = makeRunningPidState(instance: inst, plugin: plugin, identity: myIdent)
         let res = try CapabilityEngine().invoke(
             plugin: plugin,
             instance: inst,
             operationId: "exits.select",
             inputs: ["exitName": "eu-west"],
             policy: .explicitMutation,
-            expectedIdentity: myIdent
+            expectedIdentity: myIdent,
+            pinnedState: pinned
         )
         XCTAssertEqual(res.outcome, .applied)
         XCTAssertEqual(res.projected["selected"], .string("eu-west"))
@@ -278,6 +286,38 @@ final class LocalHTTPAndCapabilityTests: XCTestCase {
 }
 
 private extension LocalHTTPAndCapabilityTests {
+    func makeRunningPidState(
+        instance: InstanceDefinition,
+        plugin: LoadedPlugin,
+        identity: ProcessIdentity
+    ) -> RuntimePidState {
+        RuntimePidState(
+            instanceId: instance.id,
+            state: .running,
+            operationId: "op-local",
+            generation: 1,
+            owner: "app",
+            pid: identity.pid,
+            pgid: identity.pgid,
+            sid: identity.sid,
+            uid: identity.uid,
+            executablePath: identity.executablePath,
+            expectedExecutablePath: identity.executablePath,
+            startTimeEpochUs: identity.startTimeEpochUs,
+            logPath: "/tmp/p.log",
+            logStartOffset: 0,
+            renderedConfigPath: nil,
+            pluginSource: plugin.source,
+            manifestSHA256: plugin.manifestSHA256,
+            startedAtEpochSec: 1,
+            launchId: "launch-local",
+            pinnedConfigMode: "template",
+            pinnedEndpointsResolved: true,
+            pinnedMetricsEndpoint: instance.metricsEndpoint,
+            pinnedControlEndpoint: instance.controlEndpoint
+        )
+    }
+
     func loadYamabikoPlugin() throws -> LoadedPlugin {
         let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
         return try PluginRegistry(paths: paths).loadPlugin(id: "yamabiko")

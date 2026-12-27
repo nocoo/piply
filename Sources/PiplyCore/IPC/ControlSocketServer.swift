@@ -45,6 +45,7 @@ public final class ControlSocketServer: @unchecked Sendable {
         qos: .userInitiated,
         attributes: .concurrent
     )
+    private let acceptLoopGroup = DispatchGroup()
     private let activeWorkers = DispatchGroup()
     private let concurrencyGate = DispatchSemaphore(value: 8)
     private let stateLock = NSLock()
@@ -122,12 +123,14 @@ public final class ControlSocketServer: @unchecked Sendable {
         admissionFrozen = false
         stateLock.unlock()
 
+        acceptLoopGroup.enter()
         acceptQueue.async { [weak self] in
+            defer { self?.acceptLoopGroup.leave() }
             self?.acceptLoop(fd: fd)
         }
     }
 
-    /// Stops accepting new clients and drains active worker handlers within deadline before shutdown (P1-08).
+    /// Synchronizes accept loop exit BEFORE draining active workers so no accepted client escapes accounting (R3-P1-05).
     @discardableResult
     public func beginShutdownAndDrain(timeoutSec: Double = 5.0) -> Bool {
         stateLock.lock()
@@ -142,11 +145,13 @@ public final class ControlSocketServer: @unchecked Sendable {
             Darwin.shutdown(fd, SHUT_RDWR)
             Darwin.close(fd)
         }
-        let drained = activeWorkers.wait(timeout: .now() + max(0.1, timeoutSec)) == .success
+        let deadline = DispatchTime.now() + max(0.1, timeoutSec)
+        let acceptStopped = acceptLoopGroup.wait(timeout: deadline) == .success
+        let workersDrained = activeWorkers.wait(timeout: deadline) == .success
         if wasRunning {
             _ = unlink(socketURL.path)
         }
-        return drained
+        return acceptStopped && workersDrained
     }
 
     public func stop() {
@@ -198,8 +203,7 @@ private extension ControlSocketServer {
               let req = try? JSONDecoder().decode(ControlRPCRequest.self, from: line) else {
             return
         }
-        let response = dispatch(request: req)
-        let (_, frame) = finalizeWireResponse(request: req, raw: response)
+        let frame = dispatchEncodedFrame(request: req)
         guard !frame.isEmpty else { return }
         try? SocketIO.writeAll(fd: fd, data: frame, deadline: deadline)
     }
@@ -228,22 +232,24 @@ private extension ControlSocketServer {
         return (fallback, fallbackFrame)
     }
 
-    func dispatch(request: ControlRPCRequest) -> ControlRPCResponse {
+    func dispatchEncodedFrame(request: ControlRPCRequest) -> Data {
         if request.protocolVersion != ControlRPCRequest.currentProtocolVersion {
-            return makeConflictResponse(
+            let resp = makeConflictResponse(
                 request: request,
                 message: "Unsupported control protocol version \(request.protocolVersion)."
             )
+            return finalizeWireResponse(request: request, raw: resp).frame
         }
         if request.command == "ping" {
-            return ControlRPCResponse(
+            let resp = ControlRPCResponse(
                 requestId: request.requestId, exitCode: 0, stdout: "pong", stderr: "", status: .completed
             )
+            return finalizeWireResponse(request: request, raw: resp).frame
         }
         if request.command == "request.status" {
-            return lookupRequestStatus(request: request)
+            return finalizeWireResponse(request: request, raw: lookupRequestStatus(request: request)).frame
         }
-        return executeIdempotent(request: request)
+        return executeIdempotentEncoded(request: request)
     }
 
     func lookupRequestStatus(request: ControlRPCRequest) -> ControlRPCResponse {
@@ -310,7 +316,7 @@ private extension ControlSocketServer {
         )
     }
 
-    func executeIdempotent(request: ControlRPCRequest) -> ControlRPCResponse {
+    func executeIdempotentEncoded(request: ControlRPCRequest) -> Data {
         let key = RequestFingerprint.make(command: request.command, arguments: request.arguments)
         let shouldCache = Self.shouldCacheResponse(request)
         stateLock.lock()
@@ -318,35 +324,41 @@ private extension ControlSocketServer {
         evictExpiredLocked(nowNs: nowNs)
         if admissionFrozen && Self.isMutatingRequest(request) {
             stateLock.unlock()
-            return makeConflictResponse(request: request, message: "Piply owner is shutting down; writes frozen.")
+            let msg = "Piply owner is shutting down; writes frozen."
+            let conflict = makeConflictResponse(request: request, message: msg)
+            return finalizeWireResponse(request: request, raw: conflict).frame
         }
         if let activeKey = inFlight[request.requestId] {
             stateLock.unlock()
             if activeKey != key {
-                return makeConflictResponse(
+                let conflict = makeConflictResponse(
                     request: request,
                     message: "Request ID '\(request.requestId)' used with different payload."
                 )
+                return finalizeWireResponse(request: request, raw: conflict).frame
             }
-            return ControlRPCResponse(
+            let pending = ControlRPCResponse(
                 requestId: request.requestId, exitCode: 1, stdout: "", stderr: "", status: .pending
             )
+            return finalizeWireResponse(request: request, raw: pending).frame
         }
         if let existing = completedCache[request.requestId] {
             stateLock.unlock()
             if existing.key != key {
-                return makeConflictResponse(
+                let conflict = makeConflictResponse(
                     request: request,
                     message: "Request ID '\(request.requestId)' used with different payload."
                 )
+                return finalizeWireResponse(request: request, raw: conflict).frame
             }
-            return existing.replayResponse
+            return finalizeWireResponse(request: request, raw: existing.replayResponse).frame
         }
         inFlight[request.requestId] = key
         stateLock.unlock()
 
         let rawResult = handler(request)
-        let (finalized, _) = finalizeWireResponse(request: request, raw: rawResult)
+        // Encode fresh response ONCE and reuse exact finalized frame for first delivery.
+        let (finalized, frame) = finalizeWireResponse(request: request, raw: rawResult)
 
         stateLock.lock()
         inFlight.removeValue(forKey: request.requestId)
@@ -354,7 +366,7 @@ private extension ControlSocketServer {
             storeCompletedLocked(request: request, key: key, finalized: finalized)
         }
         stateLock.unlock()
-        return finalized
+        return frame
     }
 
     func storeCompletedLocked(

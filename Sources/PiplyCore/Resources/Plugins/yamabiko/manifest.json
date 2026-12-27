@@ -3,6 +3,7 @@
   "id": "yamabiko",
   "name": "Yamabiko",
   "summary": "Local SOCKS5/HTTP transport managed via yamabiko with optional passive metrics and authenticated local control.",
+  "requiresMutationAcceptance": true,
   "binary": {
     "executable": "yamabiko",
     "searchPaths": [

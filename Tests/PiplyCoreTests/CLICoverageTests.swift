@@ -189,13 +189,14 @@ final class CLICoverageTests: XCTestCase {
         XCTAssertEqual(CLIRouter.execute(arguments: ["plugin", "doctor", "yamabiko"], environment: env).exitCode, 0)
 
         // switch on externalConfig requires --yes; missing exit arg fails with 2; cut-flows missing --name fails 2.
+        // Stopped instances fail closed with requestConflict (exit 2) before touching control endpoints.
         XCTAssertEqual(CLIRouter.execute(arguments: ["switch", "c1"], environment: env).exitCode, 2)
         XCTAssertEqual(CLIRouter.execute(arguments: ["switch", "c1", "us2"], environment: env).exitCode, 2)
-        XCTAssertEqual(CLIRouter.execute(arguments: ["switch", "c1", "us2", "--yes"], environment: env).exitCode, 3)
+        XCTAssertEqual(CLIRouter.execute(arguments: ["switch", "c1", "us2", "--yes"], environment: env).exitCode, 2)
         XCTAssertEqual(CLIRouter.execute(arguments: ["cut-flows", "c1"], environment: env).exitCode, 2)
         XCTAssertEqual(
             CLIRouter.execute(arguments: ["cut-flows", "c1", "--name", "x.com", "--yes"], environment: env).exitCode,
-            3
+            2
         )
         XCTAssertEqual(CLIRouter.execute(arguments: ["request-status"], environment: env).exitCode, 2)
         XCTAssertEqual(CLIRouter.execute(arguments: ["request-status", "r1"], environment: env).exitCode, 1)

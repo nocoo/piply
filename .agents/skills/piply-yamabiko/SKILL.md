@@ -49,11 +49,12 @@ Use this skill whenever adding a new `yamabiko` server configuration, registerin
    ```sh
    bash scripts/upgrade-intake-yamabiko.sh \
      --binary <candidate-yamabiko-path> \
+     --expected-wire <wire-version> \
      --piply <piply-bin> \
      --config-dir /tmp/piply-canary-<tag> \
      --instance <canary-id>
    ```
-   - Intake runs **passiveRead** checks only (`telemetry.metrics`, `telemetry.status`) and emits sanitized schema drift paths without raw payloads.
+   - Intake runs **passiveRead** checks only (`telemetry.metrics`, `telemetry.status`), verifies exact wire version and unchanged canary launch identity, compares against `scripts/contracts/yamabiko-v1.json`, and writes `accepted-upgrades.json` bound to candidate + manifest SHA-256 before enabling verified L2 writes.
 4. **Gate decision**:
    - **Pass**: atomically swap the versioned symlink / binary path, restart one canary instance first, verify `piply probe` and `piply plugin doctor yamabiko`, then roll remaining instances.
    - **Drift or failure**: immediately roll back to the preserved previous binary and compatible config. Hand the sanitized drift paths (never raw configs or secrets) to `.agents/skills/piply-plugin-author/SKILL.md` to update `manifest.json` and golden fixtures before re-attempting the upgrade.

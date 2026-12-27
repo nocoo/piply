@@ -12,6 +12,7 @@ public struct ConfigPaths: Sendable, Equatable {
     public var configFileURL: URL { rootURL.appendingPathComponent("config.json") }
     public var instancesFileURL: URL { rootURL.appendingPathComponent("instances.json") }
     public var trustFileURL: URL { rootURL.appendingPathComponent("trust.json") }
+    public var acceptedUpgradesURL: URL { rootURL.appendingPathComponent("accepted-upgrades.json") }
     public var pluginsDirectoryURL: URL { rootURL.appendingPathComponent("plugins", isDirectory: true) }
     public var locksDirectoryURL: URL { rootURL.appendingPathComponent("locks", isDirectory: true) }
     public var runtimeDirectoryURL: URL { rootURL.appendingPathComponent("runtime", isDirectory: true) }

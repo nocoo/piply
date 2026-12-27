@@ -382,6 +382,7 @@ extension InstanceSupervisor {
             recordState: record?.state,
             pid: pid,
             generation: record?.generation,
+            launchId: record?.launchId,
             owner: record?.owner,
             logSignal: signal
         )

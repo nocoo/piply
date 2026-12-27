@@ -5,6 +5,7 @@ import PiplyCore
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var ownerLock: FileLock?
+    private let ownerWriteLease = OwnerWriteLease()
     private var paths: ConfigPaths?
     private var supervisor: InstanceSupervisor?
     private var ownerContext: CLIContext?
@@ -34,13 +35,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.ownerLock = lock
             self.paths = resolved
 
-            let sup = InstanceSupervisor(paths: resolved, ownerTag: "app")
+            let sup = InstanceSupervisor(paths: resolved, ownerTag: "app", writeLease: ownerWriteLease)
             try sup.reconcileOnStartup()
             self.supervisor = sup
-            let ctx = CLIContext(paths: resolved, ownerTag: "app", supervisor: sup)
+            let ctx = CLIContext(paths: resolved, ownerTag: "app", supervisor: sup, writeLease: ownerWriteLease)
             self.ownerContext = ctx
 
-            let vm = PiplyViewModel(paths: resolved, supervisor: sup)
+            let vm = PiplyViewModel(paths: resolved, supervisor: sup, writeLease: ownerWriteLease)
             self.viewModel = vm
             sup.setRuntimeObserver { [weak vm] in
                 Task { @MainActor in
@@ -185,10 +186,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let ctx = ownerContext
         let vm = viewModel
         let group = autoStartGroup
+        let lease = ownerWriteLease
         DispatchQueue.global(qos: .userInitiated).async {
             let ipcDrained = srv?.beginShutdownAndDrain(timeoutSec: 4.0) ?? true
             let autoDrained = group.wait(timeout: .now() + 4.0) == .success
             let uiDrained = vm?.drainPendingWork(timeoutSec: 4.0) ?? true
+            // Revoke owner write lease BEFORE sweep and owner.lock release so timed-out workers cannot write (R3-P1-05).
+            lease.revoke()
             sup?.beginShutdown()
             let residuals = sup?.shutdownAll(policy: policy) { inst, state in
                 Self.verifiedGracefulQuit(ctx: ctx, instance: inst, state: state)
@@ -232,7 +236,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             operationId: opId,
             policy: .explicitMutation,
             expectedIdentity: ident,
-            pinnedState: state
+            pinnedState: state,
+            mutationContext: .gracefulQuitWhileStopping
         )
         return res?.outcome == .applied
     }

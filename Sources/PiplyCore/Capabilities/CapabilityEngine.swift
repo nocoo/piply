@@ -3,26 +3,32 @@ import Foundation
 public struct CapabilityEngine: Sendable {
     let transport: LocalHTTPTransport
     let prover: any PeerIdentityProving
+    let acceptanceStore: UpgradeAcceptanceStore?
 
     public init(
         transport: LocalHTTPTransport = LocalHTTPTransport(),
-        prover: any PeerIdentityProving = DarwinPeerIdentityProver()
+        prover: any PeerIdentityProving = DarwinPeerIdentityProver(),
+        acceptanceStore: UpgradeAcceptanceStore? = nil
     ) {
         self.transport = transport
         self.prover = prover
+        self.acceptanceStore = acceptanceStore
     }
 
     public func availableCapabilities(
         plugin: LoadedPlugin,
         instance: InstanceDefinition,
-        hasVerifiedIdentity: Bool
+        hasVerifiedIdentity: Bool,
+        pinnedState: RuntimePidState? = nil
     ) -> [CapabilityAvailability] {
         guard let ops = plugin.manifest.operations else { return [] }
         return ops.map { op in
             let (supported, reason) = evaluateSupport(
+                plugin: plugin,
                 op: op,
                 instance: instance,
-                hasVerifiedIdentity: hasVerifiedIdentity
+                hasVerifiedIdentity: hasVerifiedIdentity,
+                pinnedState: pinnedState
             )
             return CapabilityAvailability(
                 operationId: op.id,
@@ -45,10 +51,20 @@ public struct CapabilityEngine: Sendable {
         expectedIdentity: ProcessIdentity? = nil,
         pinnedState: RuntimePidState? = nil,
         includeSafeSchema: Bool = false,
-        timeoutOverrideMs: Int? = nil
+        timeoutOverrideMs: Int? = nil,
+        mutationContext: LifecycleMutationContext = .runningMutation,
+        preWriteValidator: (@Sendable () throws -> Void)? = nil
     ) throws -> CapabilityInvocationResult {
         let op = try resolveAuthorizedOperation(plugin: plugin, operationId: operationId, policy: policy)
         try verifyPinnedContract(plugin: plugin, pinnedState: pinnedState)
+        if op.effectClass == .mutation {
+            try verifyCompleteLaunchForMutation(
+                plugin: plugin,
+                instanceId: instance.id,
+                pinnedState: pinnedState,
+                mutationContext: mutationContext
+            )
+        }
         guard let endpoint = resolveEndpoint(ref: op.endpointRef, instance: instance, pinnedState: pinnedState) else {
             throw PiplyError(
                 code: .capabilityUnsupported,
@@ -60,7 +76,12 @@ public struct CapabilityEngine: Sendable {
             expectedIdentity: expectedIdentity,
             pinnedState: pinnedState
         )
-        let verifier = try buildPreWriteVerifier(op: op, endpoint: endpoint, expectedIdentity: effectiveIdentity)
+        let verifier = try buildPreWriteVerifier(
+            op: op,
+            endpoint: endpoint,
+            expectedIdentity: effectiveIdentity,
+            preWriteValidator: preWriteValidator
+        )
         let request = try buildRequest(op: op, inputs: inputs, timeoutOverrideMs: timeoutOverrideMs)
         let startNs = DispatchTime.now().uptimeNanoseconds
         let response = try transport.send(request: request, endpoint: endpoint, preWriteVerifier: verifier)
@@ -83,7 +104,8 @@ public struct CapabilityEngine: Sendable {
         plugin: LoadedPlugin,
         instance: InstanceDefinition,
         pinnedState: RuntimePidState? = nil,
-        budgetSec: Double = 9.0
+        budgetSec: Double = 9.0,
+        shouldCancel: (@Sendable () -> Bool)? = nil
     ) -> PassiveDoctorReport {
         let nowNs = DispatchTime.now().uptimeNanoseconds
         let budgetNs = budgetSec <= 0 ? UInt64(0) : UInt64(budgetSec * 1_000_000_000.0)
@@ -93,6 +115,7 @@ public struct CapabilityEngine: Sendable {
         var exhausted = false
 
         for op in passiveOps {
+            if shouldCancel?() == true { break }
             let currentNs = DispatchTime.now().uptimeNanoseconds
             let remainingMs = currentNs >= deadlineNs ? 0 : Int((deadlineNs &- currentNs) / 1_000_000)
             if remainingMs <= 0 {
@@ -176,17 +199,73 @@ extension CapabilityEngine {
         return expectedIdentity
     }
 
+    func verifyCompleteLaunchForMutation(
+        plugin: LoadedPlugin,
+        instanceId: String,
+        pinnedState: RuntimePidState?,
+        mutationContext: LifecycleMutationContext
+    ) throws {
+        guard let pinned = pinnedState, pinned.instanceId == instanceId else {
+            throw PiplyError(
+                code: .requestConflict,
+                message: "Control mutation requires an active running launch record for '\(instanceId)'."
+            )
+        }
+        if mutationContext == .gracefulQuitWhileStopping {
+            guard pinned.state == .stopping || pinned.state == .running, pinned.identity != nil else {
+                throw PiplyError(
+                    code: .requestConflict,
+                    message: "Graceful quit requires a stopping or running instance identity."
+                )
+            }
+            return
+        }
+        guard pinned.state == .running,
+              pinned.launchId != nil,
+              pinned.pinnedConfigMode != nil,
+              pinned.pinnedEndpointsResolved == true,
+              let exePath = pinned.executablePath else {
+            throw PiplyError(
+                code: .requestConflict,
+                message: "Running launch metadata is incomplete; restart '\(instanceId)' before control mutations."
+            )
+        }
+        if plugin.manifest.requiresMutationAcceptance == true, let store = acceptanceStore {
+            guard store.isVerifiedForMutations(plugin: plugin, executablePath: exePath) else {
+                let msg = "Candidate binary/manifest for '\(plugin.manifest.id)' lacks verified acceptance receipt."
+                throw PiplyError(code: .capabilityUnsupported, message: msg)
+            }
+        }
+    }
+
     func evaluateSupport(
+        plugin: LoadedPlugin,
         op: PluginOperationSpec,
         instance: InstanceDefinition,
-        hasVerifiedIdentity: Bool
+        hasVerifiedIdentity: Bool,
+        pinnedState: RuntimePidState?
     ) -> (Bool, String?) {
         if !op.supported { return (false, op.unsupportedReason) }
-        if resolveEndpoint(ref: op.endpointRef, instance: instance, pinnedState: nil) == nil {
+        if resolveEndpoint(ref: op.endpointRef, instance: instance, pinnedState: pinnedState) == nil {
             return (false, "Required endpoint is not configured.")
         }
-        if op.effectClass == .mutation && !hasVerifiedIdentity {
-            return (false, "Verified running instance identity is required for control mutations.")
+        if op.effectClass == .mutation {
+            if !hasVerifiedIdentity {
+                return (false, "Verified running instance identity is required for control mutations.")
+            }
+            if let pinned = pinnedState {
+                let complete = pinned.state == .running && pinned.launchId != nil
+                    && pinned.pinnedConfigMode != nil && pinned.pinnedEndpointsResolved == true
+                if !complete {
+                    return (false, "Incomplete launch metadata; restart required for control mutations.")
+                }
+                if plugin.manifest.requiresMutationAcceptance == true,
+                   let store = acceptanceStore,
+                   let exe = pinned.executablePath,
+                   !store.isVerifiedForMutations(plugin: plugin, executablePath: exe) {
+                    return (false, "Candidate binary/manifest not verified by upgrade acceptance receipt.")
+                }
+            }
         }
         return (true, nil)
     }
@@ -213,7 +292,8 @@ extension CapabilityEngine {
     func buildPreWriteVerifier(
         op: PluginOperationSpec,
         endpoint: LocalEndpoint,
-        expectedIdentity: ProcessIdentity?
+        expectedIdentity: ProcessIdentity?,
+        preWriteValidator: (@Sendable () throws -> Void)?
     ) throws -> ((Int32) throws -> Void)? {
         guard op.effectClass == .mutation else { return nil }
         guard let expected = expectedIdentity else {
@@ -224,6 +304,7 @@ extension CapabilityEngine {
         }
         let prover = self.prover
         return { fd in
+            try preWriteValidator?()
             try prover.verifyConnectedPeer(fd: fd, endpoint: endpoint, expectedIdentity: expected)
         }
     }

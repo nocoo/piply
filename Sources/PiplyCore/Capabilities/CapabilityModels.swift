@@ -1,5 +1,10 @@
 import Foundation
 
+public enum LifecycleMutationContext: String, Sendable, Equatable {
+    case runningMutation
+    case gracefulQuitWhileStopping
+}
+
 public enum EffectPolicy: String, Sendable, Equatable {
     case passiveOnly
     case explicitActiveProbe

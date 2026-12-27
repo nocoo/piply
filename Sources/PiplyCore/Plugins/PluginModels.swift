@@ -251,6 +251,7 @@ public struct PluginManifest: Sendable, Codable, Equatable {
     public let health: PluginHealthSpec
     public let endpoints: [String: PluginEndpointSpec]?
     public let operations: [PluginOperationSpec]?
+    public let requiresMutationAcceptance: Bool?
 
     public func operation(id: String) -> PluginOperationSpec? {
         operations?.first { $0.id == id }

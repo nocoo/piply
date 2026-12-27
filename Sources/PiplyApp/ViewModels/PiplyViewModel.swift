@@ -143,15 +143,18 @@ final class PiplyViewModel {
     var staticRefreshScheduled = false
     var detailTasks: [String: Task<Void, Never>] = [:]
 
-    init(paths: ConfigPaths, supervisor: InstanceSupervisor) {
+    init(paths: ConfigPaths, supervisor: InstanceSupervisor, writeLease: OwnerWriteLease? = nil) {
         self.paths = paths
-        self.configStore = ConfigStore(paths: paths)
-        self.instanceStore = InstanceStore(paths: paths)
+        self.configStore = ConfigStore(paths: paths, writeLease: writeLease)
+        self.instanceStore = InstanceStore(paths: paths, writeLease: writeLease)
         self.registry = PluginRegistry(paths: paths)
         self.supervisor = supervisor
         let insp = DarwinProcessInspector()
         self.inspector = insp
-        self.capabilityEngine = CapabilityEngine(prover: DarwinPeerIdentityProver(inspector: insp))
+        self.capabilityEngine = CapabilityEngine(
+            prover: DarwinPeerIdentityProver(inspector: insp),
+            acceptanceStore: UpgradeAcceptanceStore(paths: paths)
+        )
         self.verifier = SOCKS5Verifier(ownershipChecker: insp)
         self.envDiagnostics = EnvironmentDiagnosticsSnapshot.placeholder(paths: paths)
     }
@@ -355,6 +358,7 @@ private extension PiplyViewModel {
         var capMap: [String: [CapabilityAvailability]] = [:]
         for snap in snaps {
             guard let plugin = pluginsById[snap.instance.pluginId] else { continue }
+            let pinned = try? deps.supervisor.readPidState(instanceId: snap.instance.id)
             let verified = Self.verifiedIdentity(
                 supervisor: deps.supervisor,
                 inspector: deps.inspector,
@@ -363,7 +367,8 @@ private extension PiplyViewModel {
             capMap[snap.instance.id] = deps.engine.availableCapabilities(
                 plugin: plugin,
                 instance: snap.instance,
-                hasVerifiedIdentity: verified != nil
+                hasVerifiedIdentity: verified != nil,
+                pinnedState: pinned
             )
         }
         return StaticRefreshPayload(

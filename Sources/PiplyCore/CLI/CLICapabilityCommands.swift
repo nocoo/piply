@@ -27,7 +27,7 @@ enum CLICapabilityCommands {
         }
         let exitName = parsed.positionals[2]
         let plugin = try ctx.registry.loadPlugin(id: inst.pluginId)
-        let pinned = try? ctx.supervisor.readPidState(instanceId: inst.id)
+        let pinned = try ctx.supervisor.readPidState(instanceId: inst.id)
         let plan = try ctx.capabilityEngine.planExitSwitch(
             plugin: plugin,
             instance: inst,
@@ -35,14 +35,17 @@ enum CLICapabilityCommands {
             pinnedState: pinned
         )
         let ident = CLICommands.verifiedIdentity(ctx: ctx, instanceId: inst.id)
-        let freshPinned = try? ctx.supervisor.readPidState(instanceId: inst.id)
+        let mutCtx = MutationExecutionContext(
+            expectedIdentity: ident,
+            pinnedState: pinned,
+            instanceLockURL: ctx.paths.instanceLockURL(for: inst.id)
+        ) { try ctx.supervisor.readPidState(instanceId: inst.id) }
         let res = try ctx.capabilityEngine.executeExitSwitch(
             plan: plan,
             plugin: plugin,
             instance: inst,
             confirmedExternalWrite: parsed.hasFlag("--yes"),
-            expectedIdentity: ident,
-            pinnedState: freshPinned
+            context: mutCtx
         )
         let suffix = res.outcome == .pendingRestart ? "pendingRestart (restart required)" : res.outcome.rawValue
         return formatCapabilityResult(
@@ -79,7 +82,7 @@ enum CLICapabilityCommands {
             throw PiplyError(code: .invalidArgs, message: "cut-flows requires non-empty --name <pattern>.")
         }
         let plugin = try ctx.registry.loadPlugin(id: inst.pluginId)
-        let pinned = try? ctx.supervisor.readPidState(instanceId: inst.id)
+        let pinned = try ctx.supervisor.readPidState(instanceId: inst.id)
         let plan = try ctx.capabilityEngine.planFlowCut(
             plugin: plugin,
             instance: inst,
@@ -87,34 +90,20 @@ enum CLICapabilityCommands {
             pinnedState: pinned
         )
         if !parsed.hasFlag("--yes") {
-            let msg = "Group flow cut for '\(plan.pattern)' "
-                + "(\(plan.exactMatchCount) exact, \(plan.suffixMatchCount) suffix) requires --yes confirmation."
-            if parsed.jsonOutput {
-                let errPayload = CLIErrorPayload(code: PiplyErrorCode.invalidArgs.rawValue, message: msg)
-                let env = CLIEnvelope(ok: false, command: "cut-flows", data: plan, error: errPayload)
-                return CLIExecutionResult(
-                    exitCode: PiplyErrorCode.invalidArgs.exitCode,
-                    stdout: CLIFormatter.encodeJSON(env) + "\n"
-                )
-            }
-            let preview = plan.matchedRows.prefix(5).map { "  - \($0.id) \($0.name) (\($0.matchKind))" }
-                .joined(separator: "\n")
-            let details = preview.isEmpty ? "" : "\n\(preview)"
-            return CLIExecutionResult(
-                exitCode: PiplyErrorCode.invalidArgs.exitCode,
-                stdout: "",
-                stderr: "[\(PiplyErrorCode.invalidArgs.rawValue)] \(msg)\n\(plan.scopeDescription)\(details)\n"
-            )
+            return formatCutFlowsPreview(plan: plan, jsonOutput: parsed.jsonOutput)
         }
         let ident = CLICommands.verifiedIdentity(ctx: ctx, instanceId: inst.id)
-        let freshPinned = try? ctx.supervisor.readPidState(instanceId: inst.id)
+        let mutCtx = MutationExecutionContext(
+            expectedIdentity: ident,
+            pinnedState: pinned,
+            instanceLockURL: ctx.paths.instanceLockURL(for: inst.id)
+        ) { try ctx.supervisor.readPidState(instanceId: inst.id) }
         let res = try ctx.capabilityEngine.executeFlowCut(
             plan: plan,
             plugin: plugin,
             instance: inst,
             confirmedGroupCut: true,
-            expectedIdentity: ident,
-            pinnedState: freshPinned
+            context: mutCtx
         )
         let closedLabel = res.projected["closed"]?.int(at: []).map(String.init) ?? "unknown"
         return formatCapabilityResult(
@@ -237,6 +226,28 @@ enum CLICapabilityCommands {
 }
 
 private extension CLICapabilityCommands {
+    static func formatCutFlowsPreview(plan: FlowCutPlan, jsonOutput: Bool) -> CLIExecutionResult {
+        let msg = "Group flow cut for '\(plan.pattern)' "
+            + "(\(plan.exactMatchCount) exact, \(plan.suffixMatchCount) suffix) requires --yes confirmation."
+        if jsonOutput {
+            let err = CLIErrorPayload(code: PiplyErrorCode.invalidArgs.rawValue, message: msg)
+            let env = CLIEnvelope(ok: false, command: "cut-flows", data: plan, error: err)
+            return CLIExecutionResult(
+                exitCode: PiplyErrorCode.invalidArgs.exitCode,
+                stdout: CLIFormatter.encodeJSON(env) + "\n"
+            )
+        }
+        let rows = plan.matchedRows.prefix(5)
+            .map { "  - \($0.id) \($0.name) (\($0.matchKind))" }
+            .joined(separator: "\n")
+        let extra = rows.isEmpty ? "" : "\n\(rows)"
+        return CLIExecutionResult(
+            exitCode: PiplyErrorCode.invalidArgs.exitCode,
+            stdout: "",
+            stderr: "[\(PiplyErrorCode.invalidArgs.rawValue)] \(msg)\n\(plan.scopeDescription)\(extra)\n"
+        )
+    }
+
     /// Centralized capability outcome mapper: never reports unsupported, rejected, or mismatched writes as ok/0 (P1-15).
     static func formatCapabilityResult(
         command: String,
@@ -267,6 +278,16 @@ private extension CLICapabilityCommands {
                 command: command,
                 code: .indeterminate,
                 message: "Operation '\(res.operationId)' produced invalid or mismatched confirmation.",
+                data: res,
+                jsonOutput: parsed.jsonOutput
+            )
+        }
+        if res.operationId == "flows.list",
+           res.drifts.contains(where: { $0.kind == .typeMismatch || $0.kind == .missingRequired }) {
+            return formatCapabilityError(
+                command: command,
+                code: .runtimeError,
+                message: "Operation 'flows.list' returned malformed or incomplete flow entries.",
                 data: res,
                 jsonOutput: parsed.jsonOutput
             )
@@ -445,53 +466,11 @@ private extension CLICapabilityCommands {
         let key = parsed.positionals[2]
         let value = parsed.positionals[3]
         let cfg = try ctx.configStore.modify { current in
-            try applyConfigKey(cfg: &current, key: key, value: value)
+            try CLICommands.applyConfigKey(cfg: &current, key: key, value: value)
         }
         if parsed.jsonOutput {
             return CLIFormatter.successJSON(command: "config set", data: cfg)
         }
         return CLIExecutionResult(exitCode: 0, stdout: "Updated \(key).\n")
-    }
-
-    static func applyConfigKey(cfg: inout PiplyConfig, key: String, value: String) throws {
-        switch key {
-        case "quitPolicy":
-            cfg.quitPolicy = try parseEnum(QuitPolicy.self, value: value, key: key)
-        case "launchAtLogin":
-            cfg.launchAtLogin = try parseBool(value)
-        case "portPool.startPort":
-            cfg.portPool.startPort = try parseInt(value)
-        case "portPool.endPort":
-            cfg.portPool.endPort = try parseInt(value)
-        case "logBufferLines":
-            cfg.logBufferLines = try parseInt(value)
-        case "logBufferMaxBytes":
-            cfg.logBufferMaxBytes = try parseInt(value)
-        case "probeTimeoutMs":
-            cfg.probeTimeoutMs = try parseInt(value)
-        default:
-            throw PiplyError(code: .invalidArgs, message: "Unknown config key '\(key)'.")
-        }
-    }
-
-    static func parseEnum<T: RawRepresentable>(_ type: T.Type, value: String, key: String) throws -> T
-    where T.RawValue == String {
-        guard let parsed = T(rawValue: value) else {
-            throw PiplyError(code: .invalidArgs, message: "Invalid value '\(value)' for \(key).")
-        }
-        return parsed
-    }
-
-    static func parseBool(_ value: String) throws -> Bool {
-        if value == "true" { return true }
-        if value == "false" { return false }
-        throw PiplyError(code: .invalidArgs, message: "Expected true or false, got '\(value)'.")
-    }
-
-    static func parseInt(_ value: String) throws -> Int {
-        guard let num = Int(value) else {
-            throw PiplyError(code: .invalidArgs, message: "Expected integer, got '\(value)'.")
-        }
-        return num
     }
 }

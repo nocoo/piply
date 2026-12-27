@@ -161,7 +161,8 @@ extension CLICommands {
             operationId: opId,
             policy: .explicitMutation,
             expectedIdentity: ident,
-            pinnedState: state
+            pinnedState: state,
+            mutationContext: .gracefulQuitWhileStopping
         )
         return res?.outcome == .applied
     }
@@ -199,5 +200,37 @@ extension CLICommands {
             throw PiplyError(code: .invalidArgs, message: "Invalid --bind-policy '\(raw)'.")
         }
         return policy
+    }
+
+    static func applyConfigKey(cfg: inout PiplyConfig, key: String, value: String) throws {
+        switch key {
+        case "quitPolicy":
+            guard let pol = QuitPolicy(rawValue: value) else {
+                throw PiplyError(code: .invalidArgs, message: "Invalid value '\(value)' for \(key).")
+            }
+            cfg.quitPolicy = pol
+        case "launchAtLogin":
+            cfg.launchAtLogin = try parseBoolValue(value)
+        case "portPool.startPort": cfg.portPool.startPort = try parseIntValue(value)
+        case "portPool.endPort": cfg.portPool.endPort = try parseIntValue(value)
+        case "logBufferLines": cfg.logBufferLines = try parseIntValue(value)
+        case "logBufferMaxBytes": cfg.logBufferMaxBytes = try parseIntValue(value)
+        case "probeTimeoutMs": cfg.probeTimeoutMs = try parseIntValue(value)
+        default:
+            throw PiplyError(code: .invalidArgs, message: "Unknown config key '\(key)'.")
+        }
+    }
+
+    private static func parseBoolValue(_ value: String) throws -> Bool {
+        if value == "true" { return true }
+        if value == "false" { return false }
+        throw PiplyError(code: .invalidArgs, message: "Expected true or false, got '\(value)'.")
+    }
+
+    private static func parseIntValue(_ value: String) throws -> Int {
+        guard let num = Int(value) else {
+            throw PiplyError(code: .invalidArgs, message: "Expected integer, got '\(value)'.")
+        }
+        return num
     }
 }

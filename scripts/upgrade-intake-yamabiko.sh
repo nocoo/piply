@@ -62,9 +62,12 @@ check_exact_wire() {
     python3 - "$VER_LINE" "$wire" <<'PY'
 import re, sys
 line, expected = sys.argv[1], sys.argv[2]
-tokens = [t.strip(",;:()[]{}") for t in re.split(r"\s+", line) if t]
-matched = any(t == expected or t == f"v{expected}" or t.endswith(f"={expected}") for t in tokens)
-sys.exit(0 if matched else 1)
+# Match ONLY an explicit named wire field (wire=<N>, wire_version=<N>, wire:<N>, wire <N>), never product version tokens.
+m = re.search(r'(?i)(?:^|[\s(,;\[])wire(?:_version)?\s*(?:[:=]\s*|\s+)v?([A-Za-z0-9._-]+)(?=$|[\s),;\]])', line)
+if not m:
+    sys.exit(1)
+found = m.group(1)
+sys.exit(0 if found == expected or f"v{found}" == expected else 1)
 PY
 }
 
@@ -108,6 +111,12 @@ printf '%s\n' "$INSPECT_JSON" | jq -e --arg bin "$CANON_BIN" --arg raw "$BIN_PAT
 }
 
 CANARY_PID="$(printf '%s\n' "$INSPECT_JSON" | jq -r '.data.snapshot.pid')"
+CANARY_GEN="$(printf '%s\n' "$INSPECT_JSON" | jq -r '.data.snapshot.generation // 0')"
+CANARY_LAUNCH_ID="$(printf '%s\n' "$INSPECT_JSON" | jq -r '.data.snapshot.launchId // ""')"
+if [[ -z "$CANARY_LAUNCH_ID" || "$CANARY_GEN" -le 0 ]]; then
+    echo "ERROR: Canary snapshot missing launchId or generation." >&2
+    exit 1
+fi
 LIVE_COMM="$(ps -p "$CANARY_PID" -o comm= 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
 if [[ -z "$LIVE_COMM" ]]; then
     echo "ERROR: Unable to observe live executable for canary PID $CANARY_PID." >&2
@@ -121,6 +130,28 @@ fi
 
 DOCTOR_JSON="$(PIPLY_TEST_MODE=1 "$PIPLY_BIN" --config-dir "$CONFIG_DIR" plugin doctor yamabiko --instance "$INSTANCE_ID" --json)"
 printf '%s\n' "$DOCTOR_JSON"
+
+# Re-verify canary launch identity AFTER doctor so a mid-intake restart/replacement cannot pass (R3-P1-08).
+AFTER_JSON="$(PIPLY_TEST_MODE=1 "$PIPLY_BIN" --config-dir "$CONFIG_DIR" inspect "$INSTANCE_ID" --json)"
+printf '%s\n' "$AFTER_JSON" | jq -e \
+    --argjson pid "$CANARY_PID" \
+    --argjson gen "$CANARY_GEN" \
+    --arg lid "$CANARY_LAUNCH_ID" '
+    .ok == true
+    and .data.snapshot.observedState == "running"
+    and .data.snapshot.pid == $pid
+    and .data.snapshot.generation == $gen
+    and .data.snapshot.launchId == $lid
+' >/dev/null || {
+    echo "ERROR: Canary launch identity changed during intake (expected pid=$CANARY_PID gen=$CANARY_GEN launchId=$CANARY_LAUNCH_ID)." >&2
+    exit 1
+}
+AFTER_COMM="$(ps -p "$CANARY_PID" -o comm= 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
+AFTER_CANON="$(python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$AFTER_COMM" 2>/dev/null || true)"
+if [[ "$AFTER_CANON" != "$CANON_BIN" ]]; then
+    echo "ERROR: Canary live executable changed during intake." >&2
+    exit 1
+fi
 
 # Validate passive doctor & inspect telemetry against versioned golden contract (no all-unsupported pass).
 jq -n \
@@ -159,23 +190,37 @@ fi
 OUT_PATH="${ACCEPTANCE_OUT:-${CONFIG_DIR%/}/accepted-upgrades.json}"
 GENERATED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 TMP_OUT="${OUT_PATH}.tmp.$$"
+EXISTING_ENTRIES='{}'
+if [[ -f "$OUT_PATH" ]]; then
+    EXISTING_ENTRIES="$(jq -c '.entries // {}' "$OUT_PATH" 2>/dev/null || echo '{}')"
+fi
 jq -n \
+    --argjson prev "$EXISTING_ENTRIES" \
     --arg bin "$CANON_BIN" \
     --arg sha "$SHA256" \
     --arg msha "$MANIFEST_SHA" \
     --arg wire "$EXPECTED_WIRE" \
     --arg ver "$VER_LINE" \
+    --arg lid "$CANARY_LAUNCH_ID" \
+    --argjson gen "$CANARY_GEN" \
     --arg ts "$GENERATED_AT" '
     {
         schemaVersion: 1,
-        pluginId: "yamabiko",
-        candidatePath: $bin,
-        candidateSHA256: $sha,
-        manifestSHA256: $msha,
-        wireVersion: $wire,
-        versionHeader: $ver,
-        l2WritesVerified: true,
-        verifiedAt: $ts
+        entries: ($prev + {
+            yamabiko: {
+                schemaVersion: 1,
+                pluginId: "yamabiko",
+                candidatePath: $bin,
+                candidateSHA256: $sha,
+                manifestSHA256: $msha,
+                wireVersion: $wire,
+                versionHeader: $ver,
+                launchId: $lid,
+                generation: $gen,
+                l2WritesVerified: true,
+                verifiedAt: $ts
+            }
+        })
     }
 ' > "$TMP_OUT"
 chmod 600 "$TMP_OUT"

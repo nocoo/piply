@@ -38,9 +38,10 @@ struct PiplyAppMain {
             }
             defer { ownerLock.release() }
 
-            let supervisor = InstanceSupervisor(paths: paths, ownerTag: "app")
+            let writeLease = OwnerWriteLease()
+            let supervisor = InstanceSupervisor(paths: paths, ownerTag: "app", writeLease: writeLease)
             try supervisor.reconcileOnStartup()
-            let ownerCtx = CLIContext(paths: paths, ownerTag: "app", supervisor: supervisor)
+            let ownerCtx = CLIContext(paths: paths, ownerTag: "app", supervisor: supervisor, writeLease: writeLease)
             let server = try makeHeadlessServer(paths: paths, ownerCtx: ownerCtx, environment: environment)
             try server.start()
 
@@ -64,7 +65,8 @@ struct PiplyAppMain {
                 paths: paths,
                 ownerCtx: ownerCtx,
                 server: server,
-                supervisor: supervisor
+                supervisor: supervisor,
+                writeLease: writeLease
             )
             return shutdownOK ? 0 : 1
         } catch {
@@ -99,10 +101,12 @@ struct PiplyAppMain {
         paths: ConfigPaths,
         ownerCtx: CLIContext,
         server: ControlSocketServer,
-        supervisor: InstanceSupervisor
+        supervisor: InstanceSupervisor,
+        writeLease: OwnerWriteLease
     ) -> Bool {
-        // Freeze new mutations, drain accepted IPC workers, invalidate pending reservations, then sweep (R2-P1-06).
+        // Freeze new mutations, drain accepted IPC workers, revoke write lease, then sweep (R3-P1-05).
         let drained = server.beginShutdownAndDrain(timeoutSec: 4.0)
+        writeLease.revoke()
         supervisor.beginShutdown()
         let rawPolicy = (try? ConfigStore(paths: paths).load().quitPolicy) ?? .stop
         // Non-interactive headless owner explicitly resolves `.ask` to `.stop`.
@@ -119,7 +123,8 @@ struct PiplyAppMain {
                 operationId: opId,
                 policy: .explicitMutation,
                 expectedIdentity: ident,
-                pinnedState: state
+                pinnedState: state,
+                mutationContext: .gracefulQuitWhileStopping
             )
             return res?.outcome == .applied
         }

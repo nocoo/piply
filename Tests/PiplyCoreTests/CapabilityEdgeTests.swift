@@ -179,28 +179,80 @@ final class CapabilityEdgeTests: XCTestCase {
             socksEndpoint: HostPort(host: "127.0.0.1", port: 46103),
             controlEndpoint: .loopbackTCP(HostPort(host: "127.0.0.1", port: 1))
         )
-        XCTAssertThrowsError(try engine.invoke(
-            plugin: plugin,
-            instance: withCtrl,
-            operationId: "exits.select",
-            inputs: ["exitName": "us1"],
-            policy: .explicitMutation
-        )) { err in XCTAssertEqual((err as? PiplyError)?.code, .identityUnverified) }
-
         let myIdent = try XCTUnwrap(DarwinProcessInspector().liveIdentity(pid: getpid()))
-        XCTAssertThrowsError(try engine.invoke(
-            plugin: plugin,
-            instance: withCtrl,
-            operationId: "exits.select",
-            inputs: [:],
-            policy: .explicitMutation,
-            expectedIdentity: myIdent
-        )) { err in XCTAssertEqual((err as? PiplyError)?.code, .invalidArgs) }
+        assertMutationGuards(engine: engine, plugin: plugin, instance: withCtrl, identity: myIdent)
 
         let unavail = engine.runPassiveDoctor(plugin: plugin, instance: noCtrl, budgetSec: 5.0)
         XCTAssertTrue(unavail.results.allSatisfy { $0.status == .unavailable })
         let connRefused = engine.runPassiveDoctor(plugin: plugin, instance: withCtrl, budgetSec: 5.0)
         XCTAssertTrue(connRefused.results.allSatisfy { $0.status == .unavailable })
+    }
+
+    private func assertMutationGuards(
+        engine: CapabilityEngine,
+        plugin: LoadedPlugin,
+        instance: InstanceDefinition,
+        identity: ProcessIdentity
+    ) {
+        let runningState = makeRunningPidState(instance: instance, plugin: plugin, identity: identity)
+        let mismatchedIdentity = ProcessIdentity(
+            pid: identity.pid + 1,
+            pgid: identity.pgid,
+            sid: identity.sid,
+            uid: identity.uid,
+            startTimeEpochUs: identity.startTimeEpochUs + 1,
+            executablePath: identity.executablePath
+        )
+        XCTAssertThrowsError(try engine.invoke(
+            plugin: plugin,
+            instance: instance,
+            operationId: "exits.select",
+            inputs: ["exitName": "us1"],
+            policy: .explicitMutation,
+            expectedIdentity: mismatchedIdentity,
+            pinnedState: runningState
+        )) { err in XCTAssertEqual((err as? PiplyError)?.code, .identityUnverified) }
+        XCTAssertThrowsError(try engine.invoke(
+            plugin: plugin,
+            instance: instance,
+            operationId: "exits.select",
+            inputs: [:],
+            policy: .explicitMutation,
+            expectedIdentity: identity,
+            pinnedState: runningState
+        )) { err in XCTAssertEqual((err as? PiplyError)?.code, .invalidArgs) }
+    }
+
+    private func makeRunningPidState(
+        instance: InstanceDefinition,
+        plugin: LoadedPlugin,
+        identity: ProcessIdentity
+    ) -> RuntimePidState {
+        RuntimePidState(
+            instanceId: instance.id,
+            state: .running,
+            operationId: "op-edge",
+            generation: 1,
+            owner: "app",
+            pid: identity.pid,
+            pgid: identity.pgid,
+            sid: identity.sid,
+            uid: identity.uid,
+            executablePath: identity.executablePath,
+            expectedExecutablePath: identity.executablePath,
+            startTimeEpochUs: identity.startTimeEpochUs,
+            logPath: "/tmp/p.log",
+            logStartOffset: 0,
+            renderedConfigPath: nil,
+            pluginSource: plugin.source,
+            manifestSHA256: plugin.manifestSHA256,
+            startedAtEpochSec: 1,
+            launchId: "launch-edge",
+            pinnedConfigMode: "template",
+            pinnedEndpointsResolved: true,
+            pinnedMetricsEndpoint: nil,
+            pinnedControlEndpoint: instance.controlEndpoint
+        )
     }
 
     private func makeEdgeControlServer() throws -> RoutingTCPHTTPServer {

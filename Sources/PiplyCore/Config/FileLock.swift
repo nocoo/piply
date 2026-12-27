@@ -213,3 +213,32 @@ public final class FileLock: @unchecked Sendable {
         return try body()
     }
 }
+
+/// Revocable write authority token checked inside every store & supervisor write transaction during shutdown (R3-P1-05).
+public final class OwnerWriteLease: @unchecked Sendable {
+    private let lock = NSLock()
+    private var revoked = false
+
+    public init() {}
+
+    public var isRevoked: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return revoked
+    }
+
+    public func revoke() {
+        lock.lock()
+        revoked = true
+        lock.unlock()
+    }
+
+    public func requireActive() throws {
+        guard !isRevoked else {
+            throw PiplyError(
+                code: .requestConflict,
+                message: "Owner write authority was revoked during shutdown."
+            )
+        }
+    }
+}
