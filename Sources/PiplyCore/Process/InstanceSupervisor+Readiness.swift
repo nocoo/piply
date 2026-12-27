@@ -325,6 +325,7 @@ extension InstanceSupervisor {
                 return
             }
             current.state = prevState
+            current.stopOriginState = nil
             try writePidState(current)
             if let ident = current.identity, prevState == .running {
                 restoreSupervisionWatcher(record: current, identity: ident)
@@ -382,7 +383,9 @@ extension InstanceSupervisor {
                     return .alreadyIdle(generation: record.generation)
                 }
                 let prevState = record.state
-                if record.state == .running || record.state == .starting || record.state == .pendingExec {
+                if record.state == .running || record.state == .starting || record.state == .pendingExec
+                    || record.state == .ambiguous {
+                    record.stopOriginState = prevState
                     record.state = .stopping
                     try writePidState(record)
                 }
@@ -457,6 +460,7 @@ extension InstanceSupervisor {
     ) throws -> Int {
         var record = initialRecord
         if record.state != .stopping {
+            record.stopOriginState = record.state
             record.state = .stopping
             try writePidState(record, bypassLease: bypassLease)
         }

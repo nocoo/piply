@@ -144,6 +144,76 @@ final class SupervisorRound7Tests: XCTestCase {
         XCTAssertFalse(residuals.isEmpty)
     }
 
+    func testReconcileNeverPromotesAmbiguousStoppingToRunning() throws {
+        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
+        try paths.ensureDirectories()
+        let port = try FakeSOCKS5Fixture.allocateFreePort()
+        try InstanceStore(paths: paths).create(makeInstance(id: "amb1", port: port, executable: "/usr/bin/true"))
+        let selfIdent = try XCTUnwrap(DarwinProcessInspector().liveIdentity(pid: getpid()))
+        let rec = RuntimePidState(
+            instanceId: "amb1",
+            state: .stopping,
+            operationId: "op-amb1",
+            generation: 1,
+            owner: "app",
+            pid: selfIdent.pid,
+            pgid: selfIdent.pgid,
+            sid: selfIdent.sid,
+            uid: selfIdent.uid,
+            executablePath: selfIdent.executablePath,
+            expectedExecutablePath: selfIdent.executablePath,
+            startTimeEpochUs: selfIdent.startTimeEpochUs,
+            logPath: paths.logFileURL(for: "amb1").path,
+            logStartOffset: 0,
+            renderedConfigPath: nil,
+            pluginSource: .builtIn,
+            manifestSHA256: "m1",
+            startedAtEpochSec: Date().timeIntervalSince1970,
+            stopOriginState: .ambiguous
+        )
+        try AtomicFileWriter.writePrivate(try JSONEncoder().encode(rec), to: paths.pidStateURL(for: "amb1"))
+
+        // Fresh owner reconcile must quarantine non-running stop origins instead of promoting to running (R8-P1-01).
+        let successor = InstanceSupervisor(paths: paths, ownerTag: "app")
+        try successor.reconcileOnStartup()
+        XCTAssertEqual(try successor.readPidState(instanceId: "amb1")?.state, .ambiguous)
+        XCTAssertThrowsError(try successor.start(instanceId: "amb1")) {
+            XCTAssertEqual(($0 as? PiplyError)?.code, .ambiguousTarget)
+        }
+    }
+
+    func testSuccessorStopAfterDetachResidualTerminatesTransitionalScriptChild() throws {
+        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
+        try paths.ensureDirectories()
+        let port = try FakeSOCKS5Fixture.allocateFreePort()
+        let srv = root.appendingPathComponent("r8-script.py")
+        try FakeSOCKS5Fixture.writeScript(at: srv, port: port)
+        let lease = OwnerWriteLease()
+        try InstanceStore(paths: paths, writeLease: lease).create(
+            makeInstance(id: "t2", port: port, executable: srv.path)
+        )
+
+        let inspector = RevokeOnExecInspector(lease: lease, scriptPath: srv.path)
+        let sup = InstanceSupervisor(paths: paths, inspector: inspector, ownerTag: "app", writeLease: lease)
+        XCTAssertThrowsError(try sup.start(instanceId: "t2"))
+        let pending = try XCTUnwrap(try sup.readPidState(instanceId: "t2"))
+        let childPid = try XCTUnwrap(pending.pid)
+
+        // Hold lock past detach sweep deadline so Detach leaves pendingExec residual (R8-P1-02).
+        let heldLock = try XCTUnwrap(try FileLock.acquire(at: paths.instanceLockURL(for: "t2"), nonBlocking: true))
+        let residuals = sup.shutdownAll(policy: .detach, detachSweepTimeoutSec: 0.1)
+        heldLock.release()
+        XCTAssertFalse(residuals.isEmpty)
+
+        // Successor reconciles to ambiguous (carrying verified image) and public Stop kills the live child.
+        let successor = InstanceSupervisor(paths: paths, ownerTag: "app")
+        try successor.reconcileOnStartup()
+        XCTAssertEqual(try successor.readPidState(instanceId: "t2")?.state, .ambiguous)
+        try successor.stop(instanceId: "t2")
+        XCTAssertNil(try successor.readPidState(instanceId: "t2"))
+        XCTAssertEqual(DarwinProcessInspector().observeProcess(pid: childPid), .gone)
+    }
+
     private func makePreSpawnRecord(id: String, renderPath: String, paths: ConfigPaths) -> RuntimePidState {
         RuntimePidState(
             instanceId: id,

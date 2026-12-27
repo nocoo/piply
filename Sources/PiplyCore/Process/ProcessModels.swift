@@ -123,6 +123,8 @@ public struct RuntimePidState: Sendable, Codable, Equatable {
     public var pinnedMetricsEndpoint: HostPort?
     public var pinnedControlEndpoint: LocalEndpoint?
     public var executableSHA256: String?
+    public var stopOriginState: PidRecordState?
+    public var preExecTransitionPending: Bool?
 
     public var identity: ProcessIdentity? {
         guard let pid, let pgid, let sid, let uid,

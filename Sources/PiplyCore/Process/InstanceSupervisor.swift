@@ -368,7 +368,9 @@ extension InstanceSupervisor {
             let remaining = max(0.0, deadline.timeIntervalSinceNow)
             try FileLock.withLock(at: paths.instanceLockURL(for: instance.id), timeoutSec: remaining) {
                 guard let rec = try readPidState(instanceId: instance.id),
-                      rec.state == .starting || rec.state == .pendingExec else {
+                      rec.state == .starting || rec.state == .pendingExec
+                      || (rec.state == .stopping
+                          && (rec.stopOriginState == .starting || rec.stopOriginState == .pendingExec)) else {
                     return
                 }
                 if rec.pid == nil {
@@ -417,6 +419,7 @@ extension InstanceSupervisor {
             return
         }
         current.state = pending.prevState
+        current.stopOriginState = nil
         try writePidState(current)
         if let ident = current.identity, pending.prevState == .running {
             restoreSupervisionWatcher(record: current, identity: ident)
@@ -434,11 +437,14 @@ extension InstanceSupervisor {
         if live.matchesStableIdentity(ident) {
             return PreparedStopTarget(record: record, prevState: effectiveState, identity: ident, alreadyGone: false)
         }
-        if (effectiveState == .pendingExec || effectiveState == .starting)
+        if (effectiveState == .pendingExec || effectiveState == .starting || record.preExecTransitionPending == true)
             && live.pid == ident.pid
             && live.startTimeEpochUs == ident.startTimeEpochUs
             && live.uid == ident.uid {
-            return PreparedStopTarget(record: record, prevState: effectiveState, identity: live, alreadyGone: false)
+            var updated = record
+            updated.executablePath = live.executablePath
+            updated.preExecTransitionPending = false
+            return PreparedStopTarget(record: updated, prevState: effectiveState, identity: live, alreadyGone: false)
         }
         cleanupIfMatches(record, bypassLease: bypassLease)
         return PreparedStopTarget(record: record, prevState: record.state, identity: ident, alreadyGone: true)

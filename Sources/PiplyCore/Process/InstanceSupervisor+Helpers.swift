@@ -197,6 +197,7 @@ extension InstanceSupervisor {
             record.executablePath = liveAfter.executablePath
             record.startTimeEpochUs = liveAfter.startTimeEpochUs
             record.executableSHA256 = preExeSHA
+            record.preExecTransitionPending = false
             try writePidState(record)
             try verifyPostStartReadiness(instance: instance, plugin: plugin, identity: liveAfter, deadline: deadline)
             return VerifiedPendingLaunch(record: record, identity: liveAfter, deadline: deadline)
@@ -217,6 +218,7 @@ extension InstanceSupervisor {
         }
         var record = populateIdentity(starting, from: preIdentity, executable: request.executablePath)
         record.state = .pendingExec
+        record.preExecTransitionPending = true
         do {
             try writePidState(record)
             try spawner.commit(pending: pending)
@@ -428,13 +430,26 @@ extension InstanceSupervisor {
         switch inspector.observeProcess(pid: ident.pid) {
         case let .alive(live) where live.matchesStableIdentity(ident):
             if record.state == .stopping {
-                record.state = .running
+                // Only restore .running if stop originated from a committed .running record (R8-P1-01).
+                record.state = (record.stopOriginState == .running) ? .running : .ambiguous
+                record.stopOriginState = nil
                 try writePidState(record)
             }
             watchAdoptedIfAppOwner(instanceId: instanceId, generation: record.generation, identity: ident)
+        case let .alive(live) where record.preExecTransitionPending == true
+            && live.pid == ident.pid
+            && live.startTimeEpochUs == ident.startTimeEpochUs
+            && live.uid == ident.uid:
+            record.executablePath = live.executablePath
+            record.preExecTransitionPending = false
+            record.stopOriginState = nil
+            record.state = .ambiguous
+            try writePidState(record)
+            watchAdoptedIfAppOwner(instanceId: instanceId, generation: record.generation, identity: live)
         case .unknown:
             var quarantined = record
             quarantined.state = .ambiguous
+            quarantined.stopOriginState = nil
             try writePidState(quarantined)
             watchAdoptedIfAppOwner(instanceId: instanceId, generation: record.generation, identity: ident)
         case .gone, .alive:
@@ -448,15 +463,25 @@ extension InstanceSupervisor {
             try removeMatchingPidAndRenderStrict(record)
             return
         }
-        if let pid = record.pid, inspector.observeProcess(pid: pid) == .gone {
-            cleanupIfMatches(record)
-            return
-        }
         var quarantined = record
+        if let pid = record.pid {
+            switch inspector.observeProcess(pid: pid) {
+            case .gone:
+                cleanupIfMatches(record)
+                return
+            case let .alive(live) where live.pid == pid
+                && live.startTimeEpochUs == record.startTimeEpochUs
+                && live.uid == record.uid:
+                quarantined.executablePath = live.executablePath
+                quarantined.preExecTransitionPending = false
+            case .alive, .unknown:
+                break
+            }
+        }
         quarantined.state = .ambiguous
         try writePidState(quarantined)
-        if let ident = record.identity {
-            watchAdoptedIfAppOwner(instanceId: instanceId, generation: record.generation, identity: ident)
+        if let ident = quarantined.identity {
+            watchAdoptedIfAppOwner(instanceId: instanceId, generation: quarantined.generation, identity: ident)
         }
     }
 
