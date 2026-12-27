@@ -80,13 +80,16 @@ public struct ConfigPaths: Sendable, Equatable {
         }
         let canonical = URL(fileURLWithPath: chosenPath).standardizedFileURL
         if testMode {
-            let path = canonical.path
-            let okPrefix = path.hasPrefix("/tmp/") || path.hasPrefix("/private/tmp/")
-                || path.hasPrefix(NSTemporaryDirectory())
+            let resolved = canonical.resolvingSymlinksInPath().path
+            let tmpBase = URL(fileURLWithPath: NSTemporaryDirectory())
+                .standardizedFileURL.resolvingSymlinksInPath().path
+            let okPrefix = resolved.hasPrefix("/tmp/")
+                || resolved.hasPrefix("/private/tmp/")
+                || resolved.hasPrefix(tmpBase.hasSuffix("/") ? tmpBase : tmpBase + "/")
             guard okPrefix else {
                 throw PiplyError(
                     code: .invalidArgs,
-                    message: "PIPLY_TEST_MODE=1 forbids config root outside temporary directory: '\(path)'."
+                    message: "PIPLY_TEST_MODE=1 forbids config root outside temporary directory: '\(resolved)'."
                 )
             }
         }

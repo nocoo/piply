@@ -22,7 +22,8 @@
       "-o", "ConnectTimeout=10",
       "-o", "ServerAliveInterval=15",
       "-o", "ServerAliveCountMax=3",
-      "-D", "{{socks_host}}:{{socks_port}}",
+      "-o", "LogLevel=ERROR",
+      "-D", "{{socks_addr}}",
       "--",
       "{{ssh_target}}"
     ],
@@ -30,13 +31,14 @@
     "templateVariables": [
       { "name": "socks_host", "type": "host", "escape": "none", "required": false, "defaultValue": "127.0.0.1" },
       { "name": "socks_port", "type": "port", "escape": "none", "required": true },
+      { "name": "socks_addr", "type": "hostPort", "escape": "none", "required": false },
       { "name": "ssh_target", "type": "string", "escape": "none", "required": true }
     ],
     "logSink": {
       "mode": "hostManagedFile",
-      "discardStdio": false,
+      "discardStdio": true,
       "maxRetainedBytes": 2097152,
-      "detachedOutputPolicy": "boundedTruncate"
+      "detachedOutputPolicy": "discardAfterStart"
     },
     "gracefulShutdown": {
       "signal": "SIGTERM",

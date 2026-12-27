@@ -37,8 +37,13 @@ public struct DarwinProcessInspector: ProcessInspecting {
     }
 
     public func listeningSockets(pid: Int32) -> [ListeningSocketInfo] {
+        inspectListeningSockets(pid: pid) ?? []
+    }
+
+    public func inspectListeningSockets(pid: Int32) -> [ListeningSocketInfo]? {
         var result: [ListeningSocketInfo] = []
-        for sock in tcpSocketInfos(pid: pid) where sock.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_LISTEN {
+        let ok = visitTCPSockets(pid: pid) { sock in
+            guard sock.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_LISTEN else { return true }
             let family = sock.psi.soi_family
             let ini = sock.psi.soi_proto.pri_tcp.tcpsi_ini
             let localPort = Int(UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_lport)))
@@ -54,23 +59,36 @@ public struct DarwinProcessInspector: ProcessInspecting {
                 isLoopback: extracted.isLoopback,
                 isWildcard: extracted.isWildcard
             ))
+            return true
         }
-        return result
+        return ok ? result : nil
     }
 
     public func isListenerOwned(endpoint: HostPort, expectedPid: Int32) -> Bool {
+        let target = normalizeEndpointHost(endpoint.host)
         let sockets = listeningSockets(pid: expectedPid)
-        return sockets.contains { $0.port == endpoint.port }
+        return sockets.contains { sock in
+            guard sock.port == endpoint.port else { return false }
+            if target.family == AF_INET {
+                return sock.family == AF_INET && (sock.address == target.address || sock.isWildcard)
+            }
+            if target.family == AF_INET6 {
+                return sock.family == AF_INET6 && (sock.address == target.address || sock.isWildcard)
+            }
+            return sock.address == target.address
+        }
     }
 
     public func hasEstablishedTCPPeer(pid: Int32, expectedTuple: EstablishedTCPTuple) -> Bool {
-        for sock in tcpSocketInfos(pid: pid) where sock.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_ESTABLISHED {
+        var matched = false
+        _ = visitTCPSockets(pid: pid) { sock in
+            guard sock.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_ESTABLISHED else { return true }
             let family = sock.psi.soi_family
-            guard family == expectedTuple.family else { continue }
+            guard family == expectedTuple.family else { return true }
             let ini = sock.psi.soi_proto.pri_tcp.tcpsi_ini
             let lport = Int(UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_lport)))
             let fport = Int(UInt16(bigEndian: UInt16(truncatingIfNeeded: ini.insi_fport)))
-            guard lport == expectedTuple.localPort && fport == expectedTuple.foreignPort else { continue }
+            guard lport == expectedTuple.localPort && fport == expectedTuple.foreignPort else { return true }
             let localAddr = extractAddress(
                 family: family,
                 v4: ini.insi_laddr.ina_46.i46a_addr4,
@@ -82,10 +100,12 @@ public struct DarwinProcessInspector: ProcessInspecting {
                 v6: ini.insi_faddr.ina_6
             ).address
             if localAddr == expectedTuple.localAddress && foreignAddr == expectedTuple.foreignAddress {
-                return true
+                matched = true
+                return false
             }
+            return true
         }
-        return false
+        return matched
     }
 
     public func reversedPeerTCPTuple(clientFd: Int32) -> EstablishedTCPTuple? {
@@ -117,27 +137,28 @@ public struct DarwinProcessInspector: ProcessInspecting {
         return UnixPeerCredentials(pid: peerPid, uid: cred.cr_uid)
     }
 
-    private func tcpSocketInfos(pid: Int32) -> [socket_fdinfo] {
-        guard pid > 0 else { return [] }
+    /// Incrementally scans process socket descriptors; returns false on inspection failure.
+    private func visitTCPSockets(pid: Int32, visitor: (socket_fdinfo) -> Bool) -> Bool {
+        guard pid > 0 else { return false }
         let bufSize = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, nil, 0)
-        guard bufSize > 0 else { return [] }
+        guard bufSize >= 0 else { return false }
+        if bufSize == 0 { return true }
         let fdStride = MemoryLayout<proc_fdinfo>.stride
         let count = Int(bufSize) / fdStride + 16
         var fds = [proc_fdinfo](repeating: proc_fdinfo(), count: count)
         let filled = proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &fds, Int32(count * fdStride))
-        guard filled > 0 else { return [] }
+        guard filled >= 0 else { return false }
 
         let actualCount = Int(filled) / fdStride
-        var sockets: [socket_fdinfo] = []
         let sockSize = Int32(MemoryLayout<socket_fdinfo>.stride)
         for idx in 0..<actualCount where fds[idx].proc_fdtype == PROX_FDTYPE_SOCKET {
             var info = socket_fdinfo()
             let got = proc_pidfdinfo(pid, fds[idx].proc_fd, PROC_PIDFDSOCKETINFO, &info, sockSize)
             if got == sockSize && info.psi.soi_kind == SOCKINFO_TCP {
-                sockets.append(info)
+                if !visitor(info) { return true }
             }
         }
-        return sockets
+        return true
     }
 
     private struct ParsedAddress {
@@ -150,6 +171,20 @@ public struct DarwinProcessInspector: ProcessInspecting {
         let family: Int32
         let address: String
         let port: Int
+    }
+
+    private func normalizeEndpointHost(_ rawHost: String) -> (family: Int32, address: String) {
+        let clean = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+        let resolved = clean == "localhost" ? "127.0.0.1" : clean
+        var v4 = in_addr()
+        if inet_pton(AF_INET, resolved, &v4) == 1 {
+            return (AF_INET, extractAddress(family: AF_INET, v4: v4, v6: in6_addr()).address)
+        }
+        var v6 = in6_addr()
+        if inet_pton(AF_INET6, resolved, &v6) == 1 {
+            return (AF_INET6, extractAddress(family: AF_INET6, v4: in_addr(), v6: v6).address)
+        }
+        return (AF_UNSPEC, resolved)
     }
 
     private func extractAddress(family: Int32, v4: in_addr, v6: in6_addr) -> ParsedAddress {

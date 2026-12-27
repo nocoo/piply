@@ -27,10 +27,35 @@ public struct GatedSpawnRequest: Sendable, Equatable {
     }
 }
 
-public struct PendingGatedProcess: Sendable, Equatable {
+public final class PendingGatedProcess: @unchecked Sendable {
     public let pid: Int32
-    fileprivate let goWriteFd: Int32
-    fileprivate let errReadFd: Int32
+    private let lock = NSLock()
+    private var goWriteFd: Int32
+    private var errReadFd: Int32
+    private var consumed = false
+
+    fileprivate init(pid: Int32, goWriteFd: Int32, errReadFd: Int32) {
+        self.pid = pid
+        self.goWriteFd = goWriteFd
+        self.errReadFd = errReadFd
+    }
+
+    deinit {
+        if let fds = takeHandles() {
+            _ = piply_gated_spawn_abort(pid, fds.goFd, fds.errFd)
+        }
+    }
+
+    fileprivate func takeHandles() -> (goFd: Int32, errFd: Int32)? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !consumed else { return nil }
+        consumed = true
+        let fds = (goWriteFd, errReadFd)
+        goWriteFd = -1
+        errReadFd = -1
+        return fds
+    }
 }
 
 public struct GatedSpawner: Sendable {
@@ -81,12 +106,14 @@ public struct GatedSpawner: Sendable {
     }
 
     public func commit(pending: PendingGatedProcess) throws {
+        guard let fds = pending.takeHandles() else {
+            throw PiplyError(code: .runtimeError, message: "Pending gated process was already consumed.")
+        }
         var execErrno: Int32 = 0
-        let rc = piply_gated_spawn_commit(pending.goWriteFd, pending.errReadFd, &execErrno)
+        let rc = piply_gated_spawn_commit(fds.goFd, fds.errFd, &execErrno)
         guard rc == 0 else {
             let code = execErrno != 0 ? execErrno : rc
-            var status: Int32 = 0
-            _ = waitpid(pending.pid, &status, 0)
+            reapChild(pid: pending.pid)
             throw PiplyError(
                 code: .runtimeError,
                 message: "execve failed for pid \(pending.pid): \(String(cString: strerror(code)))"
@@ -96,7 +123,18 @@ public struct GatedSpawner: Sendable {
 
     @discardableResult
     public func abort(pending: PendingGatedProcess) -> Bool {
-        piply_gated_spawn_abort(pending.pid, pending.goWriteFd, pending.errReadFd)
+        guard let fds = pending.takeHandles() else {
+            return false
+        }
+        return piply_gated_spawn_abort(pending.pid, fds.goFd, fds.errFd)
+    }
+
+    private func reapChild(pid: Int32) {
+        var status: Int32 = 0
+        while waitpid(pid, &status, 0) < 0 {
+            if errno == EINTR { continue }
+            break
+        }
     }
 
     private func makeCStringArray(_ items: [String]) -> [UnsafeMutablePointer<CChar>?] {

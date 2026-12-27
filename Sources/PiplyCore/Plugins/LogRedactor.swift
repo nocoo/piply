@@ -1,20 +1,24 @@
 import Foundation
 
-public struct LogRedactor: Sendable {
-    private let patternStrings: [String]
+public final class LogRedactor: @unchecked Sendable {
+    private static let ansiRegex = try? NSRegularExpression(pattern: #"\u{001B}\[[0-9;?]*[ -/]*[@-~]"#)
+
+    private let compiledPatterns: [NSRegularExpression]
+    private let compiledSignals: [(rule: LogSignalRule, regex: NSRegularExpression)]
     public let signals: [LogSignalRule]
 
     public init(patterns: [String], signals: [LogSignalRule] = []) {
-        self.patternStrings = patterns
         self.signals = signals
+        self.compiledPatterns = patterns.compactMap { try? NSRegularExpression(pattern: $0, options: []) }
+        self.compiledSignals = signals.compactMap { rule in
+            guard let regex = try? NSRegularExpression(pattern: rule.pattern, options: []) else { return nil }
+            return (rule, regex)
+        }
     }
 
     public func redactAndSanitize(_ text: String) -> String {
         var result = stripControlSequences(text)
-        for pattern in patternStrings {
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: []) else {
-                continue
-            }
+        for regex in compiledPatterns {
             let range = NSRange(result.startIndex..<result.endIndex, in: result)
             result = regex.stringByReplacingMatches(
                 in: result,
@@ -27,21 +31,18 @@ public struct LogRedactor: Sendable {
     }
 
     public func latestSignal(in lines: [String]) -> LogSignalRule? {
+        guard !compiledSignals.isEmpty else { return nil }
         for line in lines.reversed() {
-            for rule in signals {
-                if let regex = try? NSRegularExpression(pattern: rule.pattern),
-                   regex.firstMatch(in: line, range: NSRange(line.startIndex..<line.endIndex, in: line)) != nil {
-                    return rule
-                }
+            let range = NSRange(line.startIndex..<line.endIndex, in: line)
+            for entry in compiledSignals where entry.regex.firstMatch(in: line, range: range) != nil {
+                return entry.rule
             }
         }
         return nil
     }
 
     private func stripControlSequences(_ text: String) -> String {
-        guard let ansi = try? NSRegularExpression(pattern: #"\u{001B}\[[0-9;?]*[ -/]*[@-~]"#) else {
-            return text
-        }
+        guard let ansi = Self.ansiRegex else { return text }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return ansi.stringByReplacingMatches(in: text, range: range, withTemplate: "")
     }

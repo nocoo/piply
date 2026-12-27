@@ -122,10 +122,13 @@ final class IPCAndCLITests: XCTestCase {
 
     func testCLIRouterInstanceLifecycleLogsProbeAndCapabilityCommands() throws {
         let env = ["PIPLY_TEST_MODE": "1", "PIPLY_CONFIG_DIR": root.path]
-        let script = root.appendingPathComponent("mock-bin.sh")
-        try Data("#!/bin/bash\necho 'yamabiko: the exit takes streams' >> \"$4\"\nsleep 30\n".utf8).write(to: script)
-        chmod(script.path, 0o755)
-
+        let script = root.appendingPathComponent("mock-bin.py")
+        let socksPort = try FakeSOCKS5Fixture.allocateFreePort()
+        try FakeSOCKS5Fixture.writeScript(
+            at: script,
+            port: socksPort,
+            extraLogLine: "yamabiko: the exit takes streams"
+        )
         let ctrlSrv = try makeCLIControlServer()
         defer { ctrlSrv.close() }
         let metricsSrv = try RoutingTCPHTTPServer { _ in
@@ -140,41 +143,31 @@ final class IPCAndCLITests: XCTestCase {
         let add = CLIRouter.execute(
             arguments: [
                 "add", "--id", "n1", "--plugin", "yamabiko", "--config-mode", "template",
-                "--socks", "127.0.0.1:47101", "--metrics", "127.0.0.1:\(metricsSrv.port)",
+                "--socks", "127.0.0.1:\(socksPort)", "--metrics", "127.0.0.1:\(metricsSrv.port)",
                 "--control", "127.0.0.1:\(ctrlSrv.port)", "--executable", script.path, "--json"
             ],
             environment: env
         )
         XCTAssertEqual(add.exitCode, 0)
-
-        let ls = CLIRouter.execute(arguments: ["ls", "--json"], environment: env)
-        XCTAssertEqual(ls.exitCode, 0)
-        XCTAssertTrue(ls.stdout.contains("\"id\":\"n1\""))
-
-        let start = CLIRouter.execute(arguments: ["start", "n1", "--json"], environment: env)
-        XCTAssertEqual(start.exitCode, 0)
+        XCTAssertTrue(CLIRouter.execute(arguments: ["ls", "--json"], environment: env).stdout.contains("\"id\":\"n1\""))
+        XCTAssertEqual(CLIRouter.execute(arguments: ["start", "n1", "--json"], environment: env).exitCode, 0)
         defer { _ = CLIRouter.execute(arguments: ["stop", "n1", "--json"], environment: env) }
 
         let inspect = CLIRouter.execute(arguments: ["inspect", "n1", "--raw", "--json"], environment: env)
         XCTAssertEqual(inspect.exitCode, 0)
         XCTAssertTrue(inspect.stdout.contains("rttMs"))
 
-        XCTAssertEqual(CLIRouter.execute(arguments: ["exits", "n1", "--json"], environment: env).exitCode, 0)
-        XCTAssertEqual(CLIRouter.execute(arguments: ["flows", "n1", "--json"], environment: env).exitCode, 0)
-        XCTAssertEqual(CLIRouter.execute(arguments: ["probe-targets", "n1", "--json"], environment: env).exitCode, 0)
-        XCTAssertEqual(
-            CLIRouter.execute(
-                arguments: ["plugin", "doctor", "yamabiko", "--instance", "n1", "--json"],
-                environment: env
-            ).exitCode,
-            0
-        )
+        for args in [
+            ["exits", "n1", "--json"], ["flows", "n1", "--json"], ["probe-targets", "n1", "--json"],
+            ["plugin", "doctor", "yamabiko", "--instance", "n1", "--json"], ["logs", "n1", "-n", "20", "--json"]
+        ] {
+            XCTAssertEqual(CLIRouter.execute(arguments: args, environment: env).exitCode, 0)
+        }
         let cutNoYes = CLIRouter.execute(
             arguments: ["cut-flows", "n1", "--name", "example.com", "--json"],
             environment: env
         )
         XCTAssertEqual(cutNoYes.exitCode, 2)
-        XCTAssertEqual(CLIRouter.execute(arguments: ["logs", "n1", "-n", "20", "--json"], environment: env).exitCode, 0)
         XCTAssertEqual(CLIRouter.execute(arguments: ["stop", "n1", "--json"], environment: env).exitCode, 0)
         XCTAssertEqual(CLIRouter.execute(arguments: ["rm", "n1", "--yes", "--json"], environment: env).exitCode, 0)
     }

@@ -1,0 +1,170 @@
+import Darwin
+import Foundation
+
+extension InstanceSupervisor {
+    func verifyPostExecIdentity(
+        pid: Int32,
+        preIdentity: ProcessIdentity,
+        expectedExecutable: String
+    ) throws -> ProcessIdentity {
+        guard let live = inspector.liveIdentity(pid: pid) else {
+            throw PiplyError(code: .runtimeError, message: "Process \(pid) exited immediately after exec.")
+        }
+        guard live.uid == preIdentity.uid && live.startTimeEpochUs == preIdentity.startTimeEpochUs else {
+            throw PiplyError(code: .runtimeError, message: "Process \(pid) identity changed unexpectedly after exec.")
+        }
+        let allowed = allowedExecutablePaths(for: expectedExecutable)
+        let observedResolved = URL(fileURLWithPath: live.executablePath).resolvingSymlinksInPath().path
+        if !live.executablePath.isEmpty,
+           !allowed.contains(observedResolved),
+           !allowed.contains(live.executablePath) {
+            throw PiplyError(
+                code: .runtimeError,
+                message: "Observed executable '\(live.executablePath)' does not match expected '\(expectedExecutable)'."
+            )
+        }
+        return live
+    }
+
+    func allowedExecutablePaths(for executablePath: String) -> Set<String> {
+        var allowed: Set<String> = [
+            executablePath,
+            URL(fileURLWithPath: executablePath).resolvingSymlinksInPath().path
+        ]
+        guard let handle = try? FileHandle(forReadingFrom: URL(fileURLWithPath: executablePath)) else {
+            return allowed
+        }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 256),
+              let text = String(data: header, encoding: .utf8),
+              text.hasPrefix("#!") else {
+            return allowed
+        }
+        let firstLine = text.components(separatedBy: .newlines).first ?? ""
+        let parts = firstLine.dropFirst(2).trimmingCharacters(in: .whitespaces).split(separator: " ")
+        guard let interp = parts.first else { return allowed }
+        let interpStr = String(interp)
+        allowed.insert(interpStr)
+        allowed.insert(URL(fileURLWithPath: interpStr).resolvingSymlinksInPath().path)
+        if interpStr == "/usr/bin/env", parts.count >= 2 {
+            let tool = String(parts[1])
+            for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+                let candidate = "\(dir)/\(tool)"
+                allowed.insert(candidate)
+                allowed.insert(URL(fileURLWithPath: candidate).resolvingSymlinksInPath().path)
+            }
+        }
+        return allowed
+    }
+
+    func verifyPostStartReadiness(
+        instance: InstanceDefinition,
+        plugin: LoadedPlugin,
+        identity: ProcessIdentity,
+        deadline: Date
+    ) throws {
+        let privatePorts = collectPrivatePorts(for: instance)
+        let requireSOCKS = plugin.manifest.health.probe == "socks5Handshake"
+        var sawInspectionFailure = false
+        while Date() < deadline {
+            try assertProcessStillAlive(instanceId: instance.id, identity: identity)
+            guard let sockets = inspector.inspectListeningSockets(pid: identity.pid) else {
+                sawInspectionFailure = true
+                Thread.sleep(forTimeInterval: 0.02)
+                continue
+            }
+            sawInspectionFailure = false
+            try BindAuditor.audit(
+                sockets: sockets,
+                policy: instance.bindPolicy,
+                socksPort: instance.socksEndpoint.port,
+                privatePorts: privatePorts
+            )
+            if !requireSOCKS { return }
+            if hasExactSOCKSListener(
+                sockets: sockets,
+                endpoint: instance.socksEndpoint,
+                policy: instance.bindPolicy
+            ), try verifySOCKSGreetingAndReaudit(
+                instance: instance,
+                identity: identity,
+                privatePorts: privatePorts,
+                deadline: deadline
+            ) {
+                return
+            }
+            Thread.sleep(forTimeInterval: 0.025)
+        }
+        throw readinessTimeoutError(instance: instance, sawInspectionFailure: sawInspectionFailure)
+    }
+
+    private func collectPrivatePorts(for instance: InstanceDefinition) -> Set<Int> {
+        var ports: Set<Int> = []
+        if let metrics = instance.metricsEndpoint { ports.insert(metrics.port) }
+        if case let .loopbackTCP(ctrl) = instance.controlEndpoint { ports.insert(ctrl.port) }
+        return ports
+    }
+
+    private func assertProcessStillAlive(instanceId: String, identity: ProcessIdentity) throws {
+        guard let live = inspector.liveIdentity(pid: identity.pid),
+              live.matchesStableIdentity(identity) else {
+            throw PiplyError(code: .runtimeError, message: "Instance '\(instanceId)' exited before readiness.")
+        }
+    }
+
+    private func verifySOCKSGreetingAndReaudit(
+        instance: InstanceDefinition,
+        identity: ProcessIdentity,
+        privatePorts: Set<Int>,
+        deadline: Date
+    ) throws -> Bool {
+        let remainingMs = max(200, min(1500, Int(deadline.timeIntervalSinceNow * 1000)))
+        let report = SOCKS5Verifier(ownershipChecker: inspector).probe(
+            endpoint: instance.socksEndpoint,
+            expectedPid: identity.pid,
+            options: SOCKS5ProbeOptions(timeoutMs: remainingMs)
+        )
+        guard report.listenerOwnership.status == .ok,
+              report.greeting.status == .ok || report.greeting.status == .authRequired else {
+            return false
+        }
+        if let finalSockets = inspector.inspectListeningSockets(pid: identity.pid) {
+            try BindAuditor.audit(
+                sockets: finalSockets,
+                policy: instance.bindPolicy,
+                socksPort: instance.socksEndpoint.port,
+                privatePorts: privatePorts
+            )
+        }
+        return true
+    }
+
+    private func readinessTimeoutError(instance: InstanceDefinition, sawInspectionFailure: Bool) -> PiplyError {
+        if sawInspectionFailure {
+            return PiplyError(
+                code: .runtimeError,
+                message: "Unable to inspect listening sockets for instance '\(instance.id)' before timeout."
+            )
+        }
+        let ep = instance.socksEndpoint.displayString
+        return PiplyError(
+            code: .runtimeError,
+            message: "Instance '\(instance.id)' did not expose a ready SOCKS5 listener on \(ep)."
+        )
+    }
+
+    func hasExactSOCKSListener(
+        sockets: [ListeningSocketInfo],
+        endpoint: HostPort,
+        policy: BindPolicy
+    ) -> Bool {
+        let clean = endpoint.host.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+        let targetAddr = clean == "localhost" ? "127.0.0.1" : clean
+        let expectedFamily = targetAddr.contains(":") ? AF_INET6 : AF_INET
+        return sockets.contains { sock in
+            guard sock.port == endpoint.port && sock.family == expectedFamily else { return false }
+            if sock.address == targetAddr { return true }
+            return policy == .reviewedCustom && sock.isWildcard
+        }
+    }
+}

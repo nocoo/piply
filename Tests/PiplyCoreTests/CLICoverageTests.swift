@@ -98,11 +98,17 @@ final class CLICoverageTests: XCTestCase {
 
     func testCLIPlainTextLifecycleAddSetBatchRestartProbeAndErrors() throws {
         let env = ["PIPLY_TEST_MODE": "1", "PIPLY_CONFIG_DIR": root.path]
-        let script = root.appendingPathComponent("runner.sh")
-        try Data("#!/bin/bash\nsleep 20\n".utf8).write(to: script)
-        chmod(script.path, 0o755)
+        let pE1 = try FakeSOCKS5Fixture.allocateFreePort()
+        let pS1 = try FakeSOCKS5Fixture.allocateFreePort()
+        let pE1New = try FakeSOCKS5Fixture.allocateFreePort()
+        let pM1 = try FakeSOCKS5Fixture.allocateFreePort()
+        let pC1 = try FakeSOCKS5Fixture.allocateFreePort()
+        let scriptE1 = root.appendingPathComponent("runner-e1.py")
+        try FakeSOCKS5Fixture.writeScript(at: scriptE1, port: pE1New)
+        let scriptS1 = root.appendingPathComponent("runner-s1.py")
+        try FakeSOCKS5Fixture.writeScript(at: scriptS1, port: pS1)
         let extCfg = root.appendingPathComponent("ext.toml")
-        try AtomicFileWriter.writePrivate(Data("socks-listen = \"127.0.0.1:47201\"\n".utf8), to: extCfg)
+        try AtomicFileWriter.writePrivate(Data("socks-listen = \"127.0.0.1:\(pE1)\"\n".utf8), to: extCfg)
 
         // Empty ls plain text.
         XCTAssertTrue(CLIRouter.execute(arguments: ["ls"], environment: env).stdout.contains("No instances"))
@@ -111,16 +117,16 @@ final class CLICoverageTests: XCTestCase {
         XCTAssertEqual(CLIRouter.execute(arguments: ["add"], environment: env).exitCode, 2)
         let addE1 = [
             "add", "--id", "e1", "--plugin", "yamabiko", "--config-mode", "external",
-            "--config-file", extCfg.path, "--socks", "127.0.0.1:47201", "--executable", script.path
+            "--config-file", extCfg.path, "--socks", "127.0.0.1:\(pE1)", "--executable", scriptE1.path
         ]
         let addS1 = [
             "add", "--id", "s1", "--plugin", "ssh-socks", "--config-mode", "none",
-            "--arg", "ssh_target=host.local", "--socks", "127.0.0.1:47202", "--executable", script.path
+            "--arg", "ssh_target=host.local", "--socks", "127.0.0.1:\(pS1)", "--executable", scriptS1.path
         ]
         let setE1 = [
-            "set", "e1", "--name", "ExtOne", "--socks", "127.0.0.1:47205",
-            "--metrics", "127.0.0.1:47206", "--control", "127.0.0.1:47207",
-            "--bind-policy", "loopbackOnly", "--executable", script.path
+            "set", "e1", "--name", "ExtOne", "--socks", "127.0.0.1:\(pE1New)",
+            "--metrics", "127.0.0.1:\(pM1)", "--control", "127.0.0.1:\(pC1)",
+            "--bind-policy", "loopbackOnly", "--executable", scriptE1.path
         ]
         for args in [addE1, addS1, setE1, ["set", "e1", "--name", "E1", "--json"], ["start", "--all"]] {
             XCTAssertEqual(CLIRouter.execute(arguments: args, environment: env).exitCode, 0)
@@ -129,8 +135,8 @@ final class CLICoverageTests: XCTestCase {
         for cmd in [["ls"], ["inspect", "e1"], ["restart", "s1"], ["restart", "s1", "--json"], ["logs", "s1"]] {
             XCTAssertEqual(CLIRouter.execute(arguments: cmd, environment: env).exitCode, 0)
         }
-        XCTAssertEqual(CLIRouter.execute(arguments: ["probe", "--all"], environment: env).exitCode, 1)
-        XCTAssertEqual(CLIRouter.execute(arguments: ["probe", "s1", "--json"], environment: env).exitCode, 1)
+        XCTAssertEqual(CLIRouter.execute(arguments: ["probe", "--all"], environment: env).exitCode, 0)
+        XCTAssertEqual(CLIRouter.execute(arguments: ["probe", "s1", "--json"], environment: env).exitCode, 0)
         for cmd in [
             ["stop", "--all", "--json"], ["stop", "s1"], ["rm", "s1", "--yes"]
         ] {

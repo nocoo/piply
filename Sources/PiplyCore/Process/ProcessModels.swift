@@ -86,6 +86,7 @@ public enum PidRecordState: String, Sendable, Codable, Equatable {
     case pendingExec
     case running
     case stopping
+    case ambiguous
 }
 
 public struct RuntimePidState: Sendable, Codable, Equatable {
@@ -107,6 +108,8 @@ public struct RuntimePidState: Sendable, Codable, Equatable {
     public var pluginSource: PluginSourceKind
     public var manifestSHA256: String
     public var startedAtEpochSec: Double
+    public var pinnedMetricsEndpoint: HostPort?
+    public var pinnedControlEndpoint: LocalEndpoint?
 
     public var identity: ProcessIdentity? {
         guard let pid, let pgid, let sid, let uid,
@@ -128,33 +131,36 @@ public struct BackoffPolicy: Sendable, Equatable {
     public let baseDelaySec: Double
     public let maxDelaySec: Double
     public let maxRetriesInWindow: Int
+    public let windowSec: Double
     public let stableResetSec: Double
-    private var attemptCount = 0
+    private var attemptTimestamps: [Double] = []
 
     public init(
         baseDelaySec: Double = 1.0,
         maxDelaySec: Double = 30.0,
         maxRetriesInWindow: Int = 5,
+        windowSec: Double = 300.0,
         stableResetSec: Double = 60.0
     ) {
         self.baseDelaySec = baseDelaySec
         self.maxDelaySec = maxDelaySec
         self.maxRetriesInWindow = maxRetriesInWindow
+        self.windowSec = windowSec
         self.stableResetSec = stableResetSec
     }
 
     public mutating func nextDelay(now: Double, isDeterministicFailure: Bool) -> Double? {
-        _ = now
         guard !isDeterministicFailure else { return nil }
-        guard attemptCount < maxRetriesInWindow else { return nil }
-        let exp = pow(2.0, Double(attemptCount))
-        attemptCount += 1
+        attemptTimestamps.removeAll { now - $0 > windowSec }
+        guard attemptTimestamps.count < maxRetriesInWindow else { return nil }
+        let exp = pow(2.0, Double(attemptTimestamps.count))
+        attemptTimestamps.append(now)
         return min(maxDelaySec, baseDelaySec * exp)
     }
 
     public mutating func recordStableRun(uptimeSec: Double) {
         if uptimeSec >= stableResetSec {
-            attemptCount = 0
+            attemptTimestamps.removeAll()
         }
     }
 }
@@ -186,7 +192,14 @@ public enum BindAuditor {
 public protocol ProcessInspecting: ListenerOwnershipChecking, Sendable {
     func liveIdentity(pid: Int32) -> ProcessIdentity?
     func listeningSockets(pid: Int32) -> [ListeningSocketInfo]
+    func inspectListeningSockets(pid: Int32) -> [ListeningSocketInfo]?
     func hasEstablishedTCPPeer(pid: Int32, expectedTuple: EstablishedTCPTuple) -> Bool
     func reversedPeerTCPTuple(clientFd: Int32) -> EstablishedTCPTuple?
     func unixPeerCredentials(fd: Int32) -> UnixPeerCredentials?
+}
+
+public extension ProcessInspecting {
+    func inspectListeningSockets(pid: Int32) -> [ListeningSocketInfo]? {
+        listeningSockets(pid: pid)
+    }
 }

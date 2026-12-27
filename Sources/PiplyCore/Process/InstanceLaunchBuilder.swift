@@ -6,6 +6,10 @@ public struct PreparedLaunch: Sendable {
 }
 
 public struct InstanceLaunchBuilder: Sendable {
+    public static let reservedVariables: Set<String> = [
+        "socks_host", "socks_port", "socks_addr", "metrics_addr", "control_addr", "config_path", "log_path"
+    ]
+
     public let paths: ConfigPaths
     public let ownerTag: String
 
@@ -37,8 +41,9 @@ public struct InstanceLaunchBuilder: Sendable {
         let logURL = paths.logFileURL(for: instance.id)
         let sink = plugin.manifest.runtime.logSink
         if sink.mode == .hostManagedFile {
-            let maxBytes = UInt64(sink.maxRetainedBytes ?? Int(LogSinkManager.defaultMaxRotatedBytes))
-            try LogSinkManager.rotateBeforeStart(logURL: logURL, maxBytes: maxBytes)
+            var rawMax = Int(LogSinkManager.defaultMaxRotatedBytes)
+            if let configured = sink.maxRetainedBytes { rawMax = configured }
+            try LogSinkManager.rotateBeforeStart(logURL: logURL, maxBytes: UInt64(max(1024, rawMax)))
         }
         let logOffset = LogSinkManager.currentFileSize(at: logURL)
         let (configPath, renderedPath) = try prepareConfig(
@@ -46,14 +51,22 @@ public struct InstanceLaunchBuilder: Sendable {
             plugin: plugin,
             generation: generation
         )
-        let args = try buildArguments(
-            instance: instance,
-            plugin: plugin,
-            exePath: exePath,
-            configPath: configPath,
-            logPath: logURL.path
-        )
-        let discardStdio = sink.mode == .nativeRotatingFile && (sink.discardStdio ?? true)
+        let args: [String]
+        do {
+            args = try buildArguments(
+                instance: instance,
+                plugin: plugin,
+                exePath: exePath,
+                configPath: configPath,
+                logPath: logURL.path
+            )
+        } catch {
+            if let renderedPath {
+                try? FileManager.default.removeItem(atPath: renderedPath)
+            }
+            throw error
+        }
+        let discardStdio = shouldDiscardStdio(sink: sink)
         let request = GatedSpawnRequest(
             executablePath: exePath,
             arguments: args,
@@ -62,40 +75,80 @@ public struct InstanceLaunchBuilder: Sendable {
             logPath: logURL.path,
             discardStdio: discardStdio
         )
-        let starting = RuntimePidState(
+        let starting = makeStartingRecord(
+            instance: instance,
+            plugin: plugin,
+            meta: LaunchRecordMeta(
+                exePath: exePath,
+                generation: generation,
+                logPath: logURL.path,
+                logOffset: logOffset,
+                renderedPath: renderedPath
+            )
+        )
+        return PreparedLaunch(spawnRequest: request, startingRecord: starting)
+    }
+
+    private struct LaunchRecordMeta {
+        let exePath: String
+        let generation: Int
+        let logPath: String
+        let logOffset: UInt64
+        let renderedPath: String?
+    }
+
+    private func makeStartingRecord(
+        instance: InstanceDefinition,
+        plugin: LoadedPlugin,
+        meta: LaunchRecordMeta
+    ) -> RuntimePidState {
+        RuntimePidState(
             instanceId: instance.id,
             state: .starting,
             operationId: UUID().uuidString.lowercased(),
-            generation: generation,
+            generation: meta.generation,
             owner: ownerTag,
             pid: nil,
             pgid: nil,
             sid: nil,
             uid: nil,
             executablePath: nil,
-            expectedExecutablePath: exePath,
+            expectedExecutablePath: meta.exePath,
             startTimeEpochUs: nil,
-            logPath: logURL.path,
-            logStartOffset: logOffset,
-            renderedConfigPath: renderedPath,
+            logPath: meta.logPath,
+            logStartOffset: meta.logOffset,
+            renderedConfigPath: meta.renderedPath,
             pluginSource: plugin.source,
             manifestSHA256: plugin.manifestSHA256,
-            startedAtEpochSec: Date().timeIntervalSince1970
+            startedAtEpochSec: Date().timeIntervalSince1970,
+            pinnedMetricsEndpoint: instance.metricsEndpoint,
+            pinnedControlEndpoint: instance.controlEndpoint
         )
-        return PreparedLaunch(spawnRequest: request, startingRecord: starting)
     }
 
     public func minimalChildEnvironment() -> [String: String] {
         let current = ProcessInfo.processInfo.environment
+        var home = NSHomeDirectory()
+        if let envHome = current["HOME"] { home = envHome }
+        var lang = "en_US.UTF-8"
+        if let envLang = current["LANG"] { lang = envLang }
         var env: [String: String] = [
             "PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin",
-            "HOME": current["HOME"] ?? NSHomeDirectory(),
-            "LANG": current["LANG"] ?? "en_US.UTF-8"
+            "HOME": home,
+            "LANG": lang
         ]
         if let tmp = current["TMPDIR"] {
             env["TMPDIR"] = tmp
         }
         return env
+    }
+
+    private func shouldDiscardStdio(sink: LogSinkSpec) -> Bool {
+        if sink.mode == .nativeRotatingFile {
+            if let explicit = sink.discardStdio { return explicit }
+            return true
+        }
+        return sink.detachedOutputPolicy == .discardAfterStart
     }
 
     private func prepareConfig(
@@ -120,21 +173,29 @@ public struct InstanceLaunchBuilder: Sendable {
             var vars = tplSource.variables
             vars["socks_host"] = instance.socksEndpoint.host
             vars["socks_port"] = String(instance.socksEndpoint.port)
+            vars["socks_addr"] = instance.socksEndpoint.displayString
             if let metrics = instance.metricsEndpoint {
                 vars["metrics_addr"] = metrics.displayString
+            } else {
+                vars.removeValue(forKey: "metrics_addr")
             }
             if let ctrl = instance.controlEndpoint {
                 switch ctrl {
                 case let .loopbackTCP(hp): vars["control_addr"] = hp.displayString
                 case let .unixSocket(path): vars["control_addr"] = "unix:\(path)"
                 }
+            } else {
+                vars.removeValue(forKey: "control_addr")
             }
+            var defs: [TemplateVariable] = []
+            if let declared = plugin.manifest.runtime.templateVariables { defs = declared }
             let rendered = try TemplateRenderer.render(
                 template: tmplText,
-                definitions: plugin.manifest.runtime.templateVariables ?? [],
+                definitions: defs,
                 values: vars
             )
-            let ext = plugin.manifest.runtime.renderedFileExtension ?? "conf"
+            var ext = "conf"
+            if let configuredExt = plugin.manifest.runtime.renderedFileExtension { ext = configuredExt }
             let outURL = paths.renderedConfigURL(for: instance.id, generation: generation, ext: ext)
             try AtomicFileWriter.writePrivate(Data(rendered.utf8), to: outURL)
             return (outURL.path, outURL.path)
@@ -148,18 +209,21 @@ public struct InstanceLaunchBuilder: Sendable {
         configPath: String?,
         logPath: String
     ) throws -> [String] {
-        var vars: [String: String] = [
-            "socks_host": instance.socksEndpoint.host,
-            "socks_port": String(instance.socksEndpoint.port),
-            "log_path": logPath
-        ]
-        if let configPath {
-            vars["config_path"] = configPath
-        }
+        var vars: [String: String] = [:]
         if case let .none(extraArgs) = instance.configSource {
             for (key, value) in extraArgs {
+                if Self.reservedVariables.contains(key) {
+                    throw PiplyError(code: .invalidArgs, message: "Argument '\(key)' is reserved.")
+                }
                 vars[key] = value
             }
+        }
+        vars["socks_host"] = instance.socksEndpoint.host
+        vars["socks_port"] = String(instance.socksEndpoint.port)
+        vars["socks_addr"] = instance.socksEndpoint.displayString
+        vars["log_path"] = logPath
+        if let configPath {
+            vars["config_path"] = configPath
         }
         var rawArgs = plugin.manifest.runtime.args
         if plugin.manifest.runtime.logSink.mode == .nativeRotatingFile,

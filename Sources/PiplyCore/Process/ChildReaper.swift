@@ -4,6 +4,7 @@ import Foundation
 public enum ChildExitKind: Sendable, Equatable {
     case directExited(code: Int32)
     case directSignaled(signal: Int32)
+    case directUnknownStatus
     case adoptedExitedUnknownStatus
 }
 
@@ -30,18 +31,17 @@ public final class ChildReaper: @unchecked Sendable {
         source.setEventHandler { [weak self] in
             guard let self, let active = self.take(key: key) else { return }
             active.cancel()
-            let exitKind = self.reapDirectOnce(pid: identity.pid)
+            let exitKind = self.reapDirectBounded(pid: identity.pid)
             onExit(instanceId, generation, identity, exitKind)
         }
         source.resume()
 
-        // Guard against race where child exited before source resumed.
+        // Single early-exit guard checking watch ownership BEFORE invoking waitpid.
         queue.asyncAfter(deadline: .now() + 0.03) { [weak self] in
-            guard let self else { return }
+            guard let self, self.isRegistered(key: key) else { return }
             var status: Int32 = 0
             let res = self.waitNoHang(pid: identity.pid, status: &status)
-            if res == identity.pid {
-                guard let active = self.take(key: key) else { return }
+            if res == identity.pid, let active = self.take(key: key) {
                 active.cancel()
                 onExit(instanceId, generation, identity, self.decodeStatus(status))
             }
@@ -68,7 +68,7 @@ public final class ChildReaper: @unchecked Sendable {
 
         // Post-registration revalidation using kernel identity (never waitpid).
         queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            guard let self else { return }
+            guard let self, self.isRegistered(key: key) else { return }
             let stillAlive = self.inspector.liveIdentity(pid: identity.pid)?.matchesStableIdentity(identity) == true
             if !stillAlive, let active = self.take(key: key) {
                 active.cancel()
@@ -97,6 +97,12 @@ public final class ChildReaper: @unchecked Sendable {
         old?.cancel()
     }
 
+    private func isRegistered(key: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return sources[key] != nil
+    }
+
     private func take(key: String) -> DispatchSourceProcess? {
         lock.lock()
         let src = sources.removeValue(forKey: key)
@@ -104,13 +110,21 @@ public final class ChildReaper: @unchecked Sendable {
         return src
     }
 
-    private func reapDirectOnce(pid: Int32) -> ChildExitKind {
-        var status: Int32 = 0
-        let res = waitNoHang(pid: pid, status: &status)
-        if res == pid {
-            return decodeStatus(status)
+    private func reapDirectBounded(pid: Int32) -> ChildExitKind {
+        for attempt in 0..<5 {
+            var status: Int32 = 0
+            let res = waitNoHang(pid: pid, status: &status)
+            if res == pid {
+                return decodeStatus(status)
+            }
+            if res < 0 {
+                return .directUnknownStatus
+            }
+            if attempt < 4 {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
         }
-        return .directExited(code: 0)
+        return .directUnknownStatus
     }
 
     private func waitNoHang(pid: Int32, status: inout Int32) -> Int32 {

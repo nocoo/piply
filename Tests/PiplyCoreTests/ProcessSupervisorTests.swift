@@ -146,15 +146,94 @@ final class ProcessSupervisorTests: XCTestCase {
         let live = try XCTUnwrap(inspector.liveIdentity(pid: pending2.pid))
         XCTAssertEqual(live.sid, pending2.pid)
         XCTAssertEqual(live.pgid, pending2.pid)
+        XCTAssertFalse(spawner.abort(pending: pending2))
+    }
+
+    func testGatedSpawnerConcurrentGatesAndSignalDispositionReset() throws {
+        let logURL = root.appendingPathComponent("sig.log")
+        let spawner = GatedSpawner()
+        let req = GatedSpawnRequest(
+            executablePath: "/bin/sleep",
+            arguments: ["/bin/sleep", "10"],
+            workingDirectory: root.path,
+            environment: ["PATH": "/usr/bin:/bin"],
+            logPath: logURL.path,
+            discardStdio: true
+        )
+        let gateA = try spawner.begin(request: req)
+        let gateB = try spawner.begin(request: req)
+        XCTAssertTrue(spawner.abort(pending: gateA))
+        XCTAssertTrue(spawner.abort(pending: gateB))
+
+        let prevHandler = signal(SIGTERM, SIG_IGN)
+        defer { _ = signal(SIGTERM, prevHandler) }
+        let sigGate = try spawner.begin(request: req)
+        try spawner.commit(pending: sigGate)
+        _ = kill(sigGate.pid, SIGTERM)
+        var termStatus: Int32 = 0
+        XCTAssertEqual(waitpid(sigGate.pid, &termStatus, 0), sigGate.pid)
+        XCTAssertTrue((termStatus & 0x7f) != 0)
     }
 
     func testLogSinkRotationAndRedactedBoundedTail() throws {
         let logURL = root.appendingPathComponent("noisy.log")
         let big = String(repeating: "line token=secret123\n", count: 100)
         try AtomicFileWriter.writePrivate(Data(big.utf8), to: logURL)
-        try LogSinkManager.rotateBeforeStart(logURL: logURL, maxBytes: 512)
+        try LogSinkManager.rotateBeforeStart(logURL: logURL, maxBytes: 1024)
         XCTAssertFalse(FileManager.default.fileExists(atPath: logURL.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: logURL.path + ".1"))
+        let backupURL = URL(fileURLWithPath: logURL.path + ".1")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: backupURL.path))
+        XCTAssertLessThanOrEqual(LogSinkManager.aggregateRetainedBytes(logURL: logURL), 1024)
+
+        // Live enforceRetentionCeiling truncates active O_APPEND log and caps active + .1 <= budget (P1-16).
+        try AtomicFileWriter.writePrivate(Data(big.utf8), to: logURL)
+        try AtomicFileWriter.writePrivate(Data("old2".utf8), to: URL(fileURLWithPath: logURL.path + ".2"))
+        try LogSinkManager.enforceRetentionCeiling(logURL: logURL, maxBytes: 1024)
+        XCTAssertEqual(LogSinkManager.currentFileSize(at: logURL), 0)
+        XCTAssertLessThanOrEqual(LogSinkManager.aggregateRetainedBytes(logURL: logURL), 1024)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: logURL.path + ".2"))
+
+        // Oversized .1 backup alone is trimmed on both rotateBeforeStart and enforceRetentionCeiling.
+        try? FileManager.default.removeItem(at: logURL)
+        try AtomicFileWriter.writePrivate(Data(big.utf8), to: backupURL)
+        try LogSinkManager.enforceRetentionCeiling(logURL: logURL, maxBytes: 1024)
+        XCTAssertLessThanOrEqual(LogSinkManager.currentFileSize(at: backupURL), 512)
+        try AtomicFileWriter.writePrivate(Data(big.utf8), to: backupURL)
+        try AtomicFileWriter.writePrivate(Data("old2".utf8), to: URL(fileURLWithPath: logURL.path + ".2"))
+        try LogSinkManager.rotateBeforeStart(logURL: logURL, maxBytes: 1024)
+        XCTAssertLessThanOrEqual(LogSinkManager.currentFileSize(at: backupURL), 512)
+    }
+
+    func testLogSinkTailRotationUTF8SplitAndRedaction() throws {
+        let logURL = root.appendingPathComponent("utf8.log")
+        let invalidBytes = Data([0x80, 0xFF, 0x6F, 0x6B, 0x0A, 0xE4, 0xB8])
+        try AtomicFileWriter.writePrivate(invalidBytes, to: logURL)
+        let rotatedTail = try LogSinkManager.readTail(
+            logURL: logURL,
+            maxLines: 10,
+            maxBytes: 64,
+            redactor: LogRedactor(patterns: []),
+            minOffset: 999,
+            expectedInode: 1
+        )
+        XCTAssertFalse(rotatedTail.lines.isEmpty)
+        let missing = try LogSinkManager.readTail(
+            logURL: root.appendingPathComponent("no-such.log"),
+            redactor: LogRedactor(patterns: [])
+        )
+        XCTAssertTrue(missing.lines.isEmpty)
+
+        // Multi-byte UTF-8 sliced mid-codepoint still decodes cleanly (P2-15).
+        let utf8Log = String(repeating: "中", count: 20) + "\nok\n"
+        try AtomicFileWriter.writePrivate(Data(utf8Log.utf8), to: logURL)
+        let splitTail = try LogSinkManager.readTail(
+            logURL: logURL,
+            maxLines: 10,
+            maxBytes: 17,
+            redactor: LogRedactor(patterns: [])
+        )
+        XCTAssertTrue(splitTail.lines.contains("ok"))
+        XCTAssertGreaterThan(splitTail.fileInode, 0)
 
         let fresh = "boot\npassword=hidden\nyamabiko: the exit takes streams\n"
         try AtomicFileWriter.writePrivate(Data(fresh.utf8), to: logURL)
@@ -173,15 +252,23 @@ final class ProcessSupervisorTests: XCTestCase {
         XCTAssertEqual(tail.latestSignal?.badge, "Streams")
     }
 
-    func testBackoffPolicyCapsAndResetsAfterStableWindow() {
-        var policy = BackoffPolicy(baseDelaySec: 1.0, maxDelaySec: 8.0, maxRetriesInWindow: 3, stableResetSec: 60.0)
+    func testBackoffPolicyCapsSlidingWindowAndResetsAfterStableWindow() {
+        var policy = BackoffPolicy(
+            baseDelaySec: 1.0,
+            maxDelaySec: 8.0,
+            maxRetriesInWindow: 3,
+            windowSec: 60.0,
+            stableResetSec: 60.0
+        )
         XCTAssertEqual(policy.nextDelay(now: 100, isDeterministicFailure: true), nil)
         XCTAssertEqual(policy.nextDelay(now: 100, isDeterministicFailure: false), 1.0)
         XCTAssertEqual(policy.nextDelay(now: 105, isDeterministicFailure: false), 2.0)
         XCTAssertEqual(policy.nextDelay(now: 110, isDeterministicFailure: false), 4.0)
         XCTAssertNil(policy.nextDelay(now: 115, isDeterministicFailure: false))
-        policy.recordStableRun(uptimeSec: 65.0)
+        // After windowSec expires, retries unlock automatically.
         XCTAssertEqual(policy.nextDelay(now: 200, isDeterministicFailure: false), 1.0)
+        policy.recordStableRun(uptimeSec: 65.0)
+        XCTAssertEqual(policy.nextDelay(now: 205, isDeterministicFailure: false), 1.0)
     }
 
     func testBindPolicyAuditRejectsWildcardAndNonLoopbackControl() {

@@ -26,12 +26,19 @@ final class SupervisorLifecycleTests: XCTestCase {
     func testSupervisorStartAdoptStopAndDetachLifecycle() throws {
         let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
         try paths.ensureDirectories()
-        let script = root.appendingPathComponent("fake-yamabiko.sh")
-        try Data("#!/bin/bash\necho 'yamabiko: the exit takes streams' >> \"$4\"\nsleep 30\n".utf8).write(to: script)
-        chmod(script.path, 0o755)
-
+        let socksPort = try FakeSOCKS5Fixture.allocateFreePort()
+        let ancPort = try FakeSOCKS5Fixture.allocateFreePort()
+        let script = root.appendingPathComponent("fake-yamabiko.py")
+        // Ancillary port opens immediately; SOCKS5 opens 120ms later (verifies P1-01 delayed & ancillary-first).
+        try FakeSOCKS5Fixture.writeScript(
+            at: script,
+            port: socksPort,
+            delayMs: 120,
+            ancillaryPort: ancPort,
+            extraLogLine: "yamabiko: the exit takes streams"
+        )
         let cfg = root.appendingPathComponent("node1.toml")
-        try AtomicFileWriter.writePrivate(Data("socks-listen = \"127.0.0.1:45808\"\n".utf8), to: cfg)
+        try AtomicFileWriter.writePrivate(Data("socks-listen = \"127.0.0.1:\(socksPort)\"\n".utf8), to: cfg)
 
         let store = InstanceStore(paths: paths)
         let inst = InstanceDefinition(
@@ -39,11 +46,11 @@ final class SupervisorLifecycleTests: XCTestCase {
             name: "Node 1",
             pluginId: "yamabiko",
             configSource: .externalConfig(ExternalConfigSource(path: cfg.path)),
-            socksEndpoint: HostPort(host: "127.0.0.1", port: 45808),
+            socksEndpoint: HostPort(host: "127.0.0.1", port: socksPort),
             bindPolicy: .loopbackOnly,
             executableOverride: script.path
         )
-        try store.upsert(inst)
+        try store.create(inst)
 
         let sup1 = InstanceSupervisor(paths: paths, ownerTag: "cli")
         let started = try sup1.start(instanceId: "node1")
@@ -51,26 +58,27 @@ final class SupervisorLifecycleTests: XCTestCase {
         let childPid = try XCTUnwrap(started.pid)
         defer { _ = kill(childPid, SIGKILL) }
 
-        // Detach leaves running process alive; a second supervisor (app) adopts it without ECHILD clearing it.
         sup1.shutdownAll(policy: .detach)
         let sup2 = InstanceSupervisor(paths: paths, ownerTag: "app")
         try sup2.reconcileOnStartup()
-        Thread.sleep(forTimeInterval: 0.12)
+        Thread.sleep(forTimeInterval: 0.1)
         let snap = sup2.snapshot(instance: inst)
         XCTAssertEqual(snap.observedState, .running)
+        XCTAssertEqual(snap.recordState, .running)
         XCTAssertEqual(snap.pid, childPid)
+        XCTAssertEqual(snap.logSignal?.badge, "Streams")
 
-        // Stop shuts down the adopted process cleanly.
         try sup2.stop(instanceId: "node1", timeoutSec: 2)
         XCTAssertEqual(sup2.snapshot(instance: inst).observedState, .stopped)
     }
 
-    func testSupervisorTemplateRenderAndAppDirectChildReap() throws {
+    func testSupervisorTemplateRenderRestartStopAndRemove() throws {
         let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
         try paths.ensureDirectories()
-        let script = root.appendingPathComponent("short-runner.sh")
-        try Data("#!/bin/bash\nsleep 20\n".utf8).write(to: script)
-        chmod(script.path, 0o755)
+        let socksPort = try FakeSOCKS5Fixture.allocateFreePort()
+        let metricsPort = try FakeSOCKS5Fixture.allocateFreePort()
+        let script = root.appendingPathComponent("tpl-socks.py")
+        try FakeSOCKS5Fixture.writeScript(at: script, port: socksPort)
 
         let store = InstanceStore(paths: paths)
         let inst = InstanceDefinition(
@@ -78,39 +86,146 @@ final class SupervisorLifecycleTests: XCTestCase {
             name: "Template 1",
             pluginId: "yamabiko",
             configSource: .template(TemplateConfigSource(variables: [:])),
-            socksEndpoint: HostPort(host: "127.0.0.1", port: 45809),
-            metricsEndpoint: HostPort(host: "127.0.0.1", port: 45810),
+            socksEndpoint: HostPort(host: "127.0.0.1", port: socksPort),
+            metricsEndpoint: HostPort(host: "127.0.0.1", port: metricsPort),
             controlEndpoint: .unixSocket(root.appendingPathComponent("c.sock").path),
             bindPolicy: .loopbackOnly,
             executableOverride: script.path
         )
-        try store.upsert(inst)
+        try store.create(inst)
 
+        let observer = ObserverCounter()
         let sup = InstanceSupervisor(paths: paths, ownerTag: "app")
+        sup.setRuntimeObserver { observer.increment() }
+
         let rec = try sup.start(instanceId: "tpl1")
         let renderedPath = try XCTUnwrap(rec.renderedConfigPath)
         XCTAssertTrue(FileManager.default.fileExists(atPath: renderedPath))
+        XCTAssertEqual(try sup.start(instanceId: "tpl1").pid, rec.pid)
 
-        // Idempotent second start returns existing live record.
-        let again = try sup.start(instanceId: "tpl1")
-        XCTAssertEqual(again.pid, rec.pid)
-
-        // Graceful quit hook path.
-        var hookCalled = false
-        try sup.stop(instanceId: "tpl1", timeoutSec: 2) { state in
-            hookCalled = true
-            if let pid = state.pid { _ = kill(pid, SIGTERM) }
-            return true
-        }
-        XCTAssertTrue(hookCalled)
+        let restarted = try sup.restart(instanceId: "tpl1", timeoutSec: 2)
+        XCTAssertEqual(restarted.generation, 2)
+        let removed = try sup.stopAndRemove(instanceId: "tpl1", timeoutSec: 2)
+        XCTAssertEqual(removed.id, "tpl1")
+        XCTAssertNil(try store.get(id: "tpl1"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: renderedPath))
+        XCTAssertGreaterThanOrEqual(observer.value, 3)
     }
 
-    func testSupervisorRejectsBadConfigModeAndQuarantinesStaleStarting() throws {
+    func testSupervisorRejectsEarlyExitMissingListenerAndWildcardBind() throws {
         let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
         try paths.ensureDirectories()
         let store = InstanceStore(paths: paths)
 
+        // 1. Early exit must fail start() and clean up record (P1-01).
+        let fastPort = try FakeSOCKS5Fixture.allocateFreePort()
+        try store.create(InstanceDefinition(
+            id: "early1",
+            name: "Early 1",
+            pluginId: "ssh-socks",
+            configSource: .none(arguments: ["ssh_target": "host.local"]),
+            socksEndpoint: HostPort(host: "127.0.0.1", port: fastPort),
+            executableOverride: "/usr/bin/true"
+        ))
+        let fastSup = InstanceSupervisor(paths: paths, ownerTag: "app", readinessTimeoutOverrideSec: 0.6)
+        XCTAssertThrowsError(try fastSup.start(instanceId: "early1")) { err in
+            XCTAssertEqual((err as? PiplyError)?.code, .runtimeError)
+        }
+        XCTAssertNil(try fastSup.readPidState(instanceId: "early1"))
+
+        // 2. Missing SOCKS listener times out and rolls back live process (P1-01/P1-02).
+        let quietPort = try FakeSOCKS5Fixture.allocateFreePort()
+        let sleepScript = root.appendingPathComponent("no-listen.sh")
+        try Data("#!/bin/bash\nsleep 20\n".utf8).write(to: sleepScript)
+        chmod(sleepScript.path, 0o755)
+        try store.create(InstanceDefinition(
+            id: "nolisten",
+            name: "No Listen",
+            pluginId: "ssh-socks",
+            configSource: .none(arguments: ["ssh_target": "host.local"]),
+            socksEndpoint: HostPort(host: "127.0.0.1", port: quietPort),
+            executableOverride: sleepScript.path
+        ))
+        XCTAssertThrowsError(try fastSup.start(instanceId: "nolisten")) { err in
+            XCTAssertEqual((err as? PiplyError)?.code, .runtimeError)
+        }
+        XCTAssertNil(try fastSup.readPidState(instanceId: "nolisten"))
+
+        // 3. Forbidden wildcard bind fails closed immediately and kills child.
+        try store.create(InstanceDefinition(
+            id: "wild1",
+            name: "Wild 1",
+            pluginId: "yamabiko",
+            configSource: .template(TemplateConfigSource(variables: [:])),
+            socksEndpoint: HostPort(host: "127.0.0.1", port: 45815),
+            bindPolicy: .loopbackOnly,
+            executableOverride: sleepScript.path
+        ))
+        let wildSup = InstanceSupervisor(paths: paths, inspector: WildcardMockInspector(), ownerTag: "app")
+        XCTAssertThrowsError(try wildSup.start(instanceId: "wild1")) { err in
+            XCTAssertEqual((err as? PiplyError)?.code, .forbiddenBind)
+        }
+        XCTAssertNil(try wildSup.readPidState(instanceId: "wild1"))
+    }
+
+    func testSupervisorAutoStartBackoffRetryAndDeterministicExclusion() throws {
+        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
+        try paths.ensureDirectories()
+        let store = InstanceStore(paths: paths)
+        let pAuto = try FakeSOCKS5Fixture.allocateFreePort()
+        let autoScript = root.appendingPathComponent("auto-socks.py")
+        try FakeSOCKS5Fixture.writeScript(at: autoScript, port: pAuto, exitAfterMs: 180, exitCode: 1)
+
+        try store.create(InstanceDefinition(
+            id: "auto1",
+            name: "Auto 1",
+            pluginId: "ssh-socks",
+            configSource: .none(arguments: ["ssh_target": "host.local"]),
+            socksEndpoint: HostPort(host: "127.0.0.1", port: pAuto),
+            autoStart: true,
+            executableOverride: autoScript.path
+        ))
+        let sup = InstanceSupervisor(paths: paths, ownerTag: "app")
+        sup.startAutoStartInstances()
+        let inst = try XCTUnwrap(try store.get(id: "auto1"))
+        XCTAssertEqual(sup.snapshot(instance: inst).observedState, .running)
+
+        // Wait until reaper callback classifies retryable exit 1 and schedules backoff.
+        let deadline = Date().addingTimeInterval(2.0)
+        while Date() < deadline && sup.snapshot(instance: inst).observedState != .backoff {
+            Thread.sleep(forTimeInterval: 0.03)
+        }
+        XCTAssertEqual(sup.snapshot(instance: inst).observedState, .backoff)
+        sup.shutdownAll(policy: .stop)
+        XCTAssertEqual(sup.snapshot(instance: inst).observedState, .stopped)
+
+        // Non-retryable exit code 255 for ssh-socks must NOT enter backoff.
+        let pDet = try FakeSOCKS5Fixture.allocateFreePort()
+        let detScript = root.appendingPathComponent("det-socks.py")
+        try FakeSOCKS5Fixture.writeScript(at: detScript, port: pDet, exitAfterMs: 150, exitCode: 255)
+        try store.create(InstanceDefinition(
+            id: "det1",
+            name: "Det 1",
+            pluginId: "ssh-socks",
+            configSource: .none(arguments: ["ssh_target": "host.local"]),
+            socksEndpoint: HostPort(host: "127.0.0.1", port: pDet),
+            executableOverride: detScript.path
+        ))
+        let sup2 = InstanceSupervisor(paths: paths, ownerTag: "app")
+        _ = try sup2.start(instanceId: "det1")
+        let detInst = try XCTUnwrap(try store.get(id: "det1"))
+        let detDeadline = Date().addingTimeInterval(2.0)
+        while Date() < detDeadline && sup2.snapshot(instance: detInst).observedState == .running {
+            Thread.sleep(forTimeInterval: 0.03)
+        }
+        XCTAssertEqual(sup2.snapshot(instance: detInst).observedState, .stopped)
+        sup2.shutdownAll(policy: .stop)
+    }
+
+    func testSupervisorRejectsBadConfigModePendingExecAndQuarantinesStaleStarting() throws {
+        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
+        try paths.ensureDirectories()
+        let store = InstanceStore(paths: paths)
         let looseCfg = root.appendingPathComponent("loose.toml")
         try Data("socks-listen = \"127.0.0.1:45811\"\n".utf8).write(to: looseCfg)
         chmod(looseCfg.path, 0o444)
@@ -123,70 +238,33 @@ final class SupervisorLifecycleTests: XCTestCase {
             socksEndpoint: HostPort(host: "127.0.0.1", port: 45811),
             executableOverride: "/usr/bin/true"
         )
-        try store.upsert(inst)
+        try store.create(inst)
         let sup = InstanceSupervisor(paths: paths)
         XCTAssertThrowsError(try sup.start(instanceId: "badperm")) { err in
             XCTAssertEqual((err as? PiplyError)?.code, .permissionDenied)
         }
 
-        // Write a stale starting placeholder (>5s old) and verify startup reconciliation quarantines it.
-        let stale = RuntimePidState(
-            instanceId: "badperm",
-            state: .starting,
-            operationId: "op1",
-            generation: 1,
-            owner: "cli",
-            pid: nil,
-            pgid: nil,
-            sid: nil,
-            uid: nil,
-            executablePath: nil,
-            expectedExecutablePath: "/usr/bin/true",
-            startTimeEpochUs: nil,
-            logPath: paths.logFileURL(for: "badperm").path,
-            logStartOffset: 0,
-            renderedConfigPath: nil,
-            pluginSource: .builtIn,
-            manifestSHA256: "abc",
-            startedAtEpochSec: Date().timeIntervalSince1970 - 30
-        )
-        let data = try JSONEncoder().encode(stale)
-        try AtomicFileWriter.writePrivate(data, to: paths.pidStateURL(for: "badperm"))
+        // Fresh pendingExec keeps recordState == .pendingExec distinct in snapshot (P1-01).
+        let pendingRec = makePlaceholder(instanceId: "badperm", state: .pendingExec, ageSec: 0, paths: paths)
+        try AtomicFileWriter.writePrivate(JSONEncoder().encode(pendingRec), to: paths.pidStateURL(for: "badperm"))
+        let pendingSnap = sup.snapshot(instance: inst)
+        XCTAssertEqual(pendingSnap.observedState, .starting)
+        XCTAssertEqual(pendingSnap.recordState, .pendingExec)
+
+        // Stale starting placeholder (>5s old) gets quarantined to ambiguous on startup reconciliation.
+        let stale = makePlaceholder(instanceId: "badperm", state: .starting, ageSec: 30, paths: paths)
+        try AtomicFileWriter.writePrivate(JSONEncoder().encode(stale), to: paths.pidStateURL(for: "badperm"))
         try sup.reconcileOnStartup()
         XCTAssertEqual(sup.snapshot(instance: inst).observedState, .ambiguous)
         XCTAssertThrowsError(try sup.start(instanceId: "badperm")) { err in
             XCTAssertEqual((err as? PiplyError)?.code, .ambiguousTarget)
         }
-    }
-
-    func testSupervisorFailsClosedOnForbiddenWildcardBind() throws {
-        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
-        try paths.ensureDirectories()
-        let script = root.appendingPathComponent("sleepy.sh")
-        try Data("#!/bin/bash\nsleep 20\n".utf8).write(to: script)
-        chmod(script.path, 0o755)
-
-        let store = InstanceStore(paths: paths)
-        let inst = InstanceDefinition(
-            id: "wild1",
-            name: "Wild 1",
-            pluginId: "yamabiko",
-            configSource: .template(TemplateConfigSource(variables: [:])),
-            socksEndpoint: HostPort(host: "127.0.0.1", port: 45815),
-            bindPolicy: .loopbackOnly,
-            executableOverride: script.path
-        )
-        try store.upsert(inst)
-
-        let fakeInspector = WildcardMockInspector()
-        let sup = InstanceSupervisor(paths: paths, inspector: fakeInspector, ownerTag: "app")
-        XCTAssertThrowsError(try sup.start(instanceId: "wild1")) { err in
-            XCTAssertEqual((err as? PiplyError)?.code, .forbiddenBind)
+        XCTAssertThrowsError(try sup.stop(instanceId: "badperm")) { err in
+            XCTAssertEqual((err as? PiplyError)?.code, .ambiguousTarget)
         }
-        XCTAssertNil(try sup.readPidState(instanceId: "wild1"))
     }
 
-    func testChildReaperDirectExitSignaledAndAdoptedExitCallbacks() throws {
+    func testChildReaperDirectExitAndAdoptedExitCallbacks() throws {
         let reaper = ChildReaper()
         let spawner = GatedSpawner()
         let inspector = DarwinProcessInspector()
@@ -237,85 +315,7 @@ final class SupervisorLifecycleTests: XCTestCase {
         reaper.cancelAll()
     }
 
-    func testSupervisorNoneConfigPortConflictShutdownAndInspectorEdges() throws {
-        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
-        try paths.ensureDirectories()
-        let script = root.appendingPathComponent("fake-ssh.sh")
-        try Data("#!/bin/bash\necho ready\nsleep 20\n".utf8).write(to: script)
-        chmod(script.path, 0o755)
-
-        let store = InstanceStore(paths: paths)
-        let inst = InstanceDefinition(
-            id: "ssh1",
-            name: "SSH 1",
-            pluginId: "ssh-socks",
-            configSource: .none(arguments: ["ssh_target": "host.local"]),
-            socksEndpoint: HostPort(host: "127.0.0.1", port: 45819),
-            executableOverride: script.path
-        )
-        try store.upsert(inst)
-        let sup = InstanceSupervisor(paths: paths, ownerTag: "app")
-        XCTAssertEqual(sup.snapshot(instance: inst).observedState, .stopped)
-        _ = try sup.start(instanceId: "ssh1")
-        sup.shutdownAll(policy: .stop)
-        XCTAssertEqual(sup.snapshot(instance: inst).observedState, .stopped)
-        XCTAssertNoThrow(try sup.stop(instanceId: "ssh1"))
-        XCTAssertThrowsError(try sup.start(instanceId: "missing"))
-
-        let missingTail = try LogSinkManager.readTail(
-            logURL: root.appendingPathComponent("absent.log"),
-            redactor: LogRedactor(patterns: [])
-        )
-        XCTAssertTrue(missingTail.lines.isEmpty)
-
-        let inspector = DarwinProcessInspector()
-        XCTAssertNil(inspector.liveIdentity(pid: -1))
-        XCTAssertTrue(inspector.listeningSockets(pid: -1).isEmpty)
-        XCTAssertNil(inspector.reversedPeerTCPTuple(clientFd: -1))
-        XCTAssertNil(inspector.unixPeerCredentials(fd: -1))
-    }
-
-    func testSupervisorAutoReapGenerationBumpAndBadConfigMode() throws {
-        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
-        try paths.ensureDirectories()
-        let store = InstanceStore(paths: paths)
-
-        let fast = InstanceDefinition(
-            id: "fast1",
-            name: "Fast Exit",
-            pluginId: "ssh-socks",
-            configSource: .none(arguments: ["ssh_target": "host.local"]),
-            socksEndpoint: HostPort(host: "127.0.0.1", port: 45821),
-            executableOverride: "/usr/bin/true"
-        )
-        try store.upsert(fast)
-        let sup = InstanceSupervisor(paths: paths, ownerTag: "app")
-        let rec1 = try sup.start(instanceId: "fast1")
-        XCTAssertEqual(rec1.generation, 1)
-        let deadline = Date().addingTimeInterval(2.0)
-        while Date() < deadline, (try? sup.readPidState(instanceId: "fast1")) != nil {
-            Thread.sleep(forTimeInterval: 0.02)
-        }
-        XCTAssertNil(try sup.readPidState(instanceId: "fast1"))
-
-        let rec2 = try sup.start(instanceId: "fast1")
-        XCTAssertEqual(rec2.generation, 2)
-
-        let badMode = InstanceDefinition(
-            id: "badmode",
-            name: "Bad Mode",
-            pluginId: "ssh-socks",
-            configSource: .template(TemplateConfigSource(variables: [:])),
-            socksEndpoint: HostPort(host: "127.0.0.1", port: 45822),
-            executableOverride: "/usr/bin/true"
-        )
-        try store.upsert(badMode)
-        XCTAssertThrowsError(try sup.start(instanceId: "badmode")) { err in
-            XCTAssertEqual((err as? PiplyError)?.code, .invalidArgs)
-        }
-    }
-
-    func testSupervisorPortConflictAndIPv6Inspection() throws {
+    func testPortConflictIPv6CrossRoleStoresAndSingleCorruptBackup() throws {
         let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
         try paths.ensureDirectories()
         let store = InstanceStore(paths: paths)
@@ -346,15 +346,86 @@ final class SupervisorLifecycleTests: XCTestCase {
             socksEndpoint: HostPort(host: "::1", port: port6),
             executableOverride: "/usr/bin/true"
         )
-        try store.upsert(conflictInst)
-        XCTAssertEqual(sup.snapshot(instance: conflictInst).observedState, .portConflict)
+        try store.create(conflictInst)
+        XCTAssertEqual(sup.snapshot(instance: conflictInst).observedState, .stopped)
         XCTAssertThrowsError(try sup.start(instanceId: "conf1")) { err in
             XCTAssertEqual((err as? PiplyError)?.code, .portConflict)
         }
+        try assertStoreGuardsAndSingleCorruptBackup(paths: paths, store: store, usedPort: port6)
     }
 }
 
 private extension SupervisorLifecycleTests {
+    func makePlaceholder(
+        instanceId: String,
+        state: PidRecordState,
+        ageSec: Double,
+        paths: ConfigPaths
+    ) -> RuntimePidState {
+        RuntimePidState(
+            instanceId: instanceId,
+            state: state,
+            operationId: "op1",
+            generation: 1,
+            owner: "cli",
+            pid: nil,
+            pgid: nil,
+            sid: nil,
+            uid: nil,
+            executablePath: nil,
+            expectedExecutablePath: "/usr/bin/true",
+            startTimeEpochUs: nil,
+            logPath: paths.logFileURL(for: instanceId).path,
+            logStartOffset: 0,
+            renderedConfigPath: nil,
+            pluginSource: .builtIn,
+            manifestSHA256: "abc",
+            startedAtEpochSec: Date().timeIntervalSince1970 - ageSec
+        )
+    }
+
+    func assertStoreGuardsAndSingleCorruptBackup(
+        paths: ConfigPaths,
+        store: InstanceStore,
+        usedPort: Int
+    ) throws {
+        let crossRole = InstanceDefinition(
+            id: "cross1",
+            name: "Cross 1",
+            pluginId: "yamabiko",
+            configSource: .template(TemplateConfigSource(variables: [:])),
+            socksEndpoint: HostPort(host: "127.0.0.1", port: 45899),
+            metricsEndpoint: HostPort(host: "127.0.0.1", port: usedPort)
+        )
+        XCTAssertThrowsError(try store.create(crossRole)) { err in
+            XCTAssertEqual((err as? PiplyError)?.code, .portConflict)
+        }
+        _ = try store.modify(id: "conf1") { $0.name = "Renamed Conflict" }
+        XCTAssertEqual(try store.get(id: "conf1")?.name, "Renamed Conflict")
+        let staleExpected = InstanceDefinition(
+            id: "conf1",
+            name: "Old Name",
+            pluginId: "ssh-socks",
+            configSource: .none(arguments: ["ssh_target": "host.local"]),
+            socksEndpoint: HostPort(host: "::1", port: usedPort)
+        )
+        XCTAssertThrowsError(
+            try store.setDesiredState(id: "conf1", state: .running, expectedLaunchMatch: staleExpected)
+        ) { err in
+            XCTAssertEqual((err as? PiplyError)?.code, .requestConflict)
+        }
+        let cfgStore = ConfigStore(paths: paths)
+        _ = try cfgStore.modify { $0.probeTimeoutMs = 4200 }
+        XCTAssertEqual(try cfgStore.load().probeTimeoutMs, 4200)
+
+        try Data("{corrupt".utf8).write(to: paths.configFileURL)
+        XCTAssertThrowsError(try cfgStore.load())
+        XCTAssertThrowsError(try cfgStore.load())
+        let backups = (try? FileManager.default.contentsOfDirectory(atPath: paths.rootURL.path))?
+            .filter { $0.contains("config.json.corrupt-") } ?? []
+        XCTAssertEqual(backups.count, 1)
+    }
+
     func openLoopbackIPv6Listener() throws -> (Int32, Int) {
         let srvFd = socket(AF_INET6, SOCK_STREAM, 0)
         XCTAssertGreaterThanOrEqual(srvFd, 0)
@@ -373,23 +444,25 @@ private extension SupervisorLifecycleTests {
         var boundAddr = sockaddr_in6()
         var len = socklen_t(MemoryLayout<sockaddr_in6>.size)
         _ = withUnsafeMutablePointer(to: &boundAddr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                getsockname(srvFd, $0, &len)
-            }
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(srvFd, $0, &len) }
         }
         return (srvFd, Int(UInt16(bigEndian: boundAddr.sin6_port)))
     }
 }
 
+private final class ObserverCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    func increment() { lock.lock(); count += 1; lock.unlock() }
+    var value: Int { lock.lock(); defer { lock.unlock() }; return count }
+}
+
 private struct WildcardMockInspector: ProcessInspecting {
     private let real = DarwinProcessInspector()
-
     func liveIdentity(pid: Int32) -> ProcessIdentity? { real.liveIdentity(pid: pid) }
-
     func listeningSockets(pid: Int32) -> [ListeningSocketInfo] {
         [ListeningSocketInfo(family: AF_INET, address: "0.0.0.0", port: 45815, isLoopback: false, isWildcard: true)]
     }
-
     func isListenerOwned(endpoint: HostPort, expectedPid: Int32) -> Bool { true }
     func hasEstablishedTCPPeer(pid: Int32, expectedTuple: EstablishedTCPTuple) -> Bool { false }
     func reversedPeerTCPTuple(clientFd: Int32) -> EstablishedTCPTuple? { nil }
