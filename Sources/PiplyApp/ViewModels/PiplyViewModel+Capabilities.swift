@@ -14,39 +14,45 @@ extension PiplyViewModel {
         let engine = capabilityEngine
         let epoch = visibilityEpoch
         busyInstanceIds.insert(instanceId)
-        runOnWorkQueue { [weak self] in
-            do {
-                guard let inst = try store.get(id: instanceId) else {
-                    Task { @MainActor in self?.busyInstanceIds.remove(instanceId) }
-                    return
-                }
-                let plugin = try reg.loadPlugin(id: inst.pluginId)
-                let pinned = try sup.readPidState(instanceId: instanceId)
-                let plan = try engine.planExitSwitch(
-                    plugin: plugin,
-                    instance: inst,
-                    exitName: exitName,
-                    pinnedState: pinned
-                )
-                Task { @MainActor in
-                    guard let self else { return }
-                    self.busyInstanceIds.remove(instanceId)
-                    guard self.isUIVisible, self.visibilityEpoch == epoch else { return }
-                    if plan.requiresExternalPersistenceConfirmation {
-                        self.pendingExitSwitchPlan = plan
-                        onNeedsConfirmation?()
-                    } else {
-                        self.executeConfirmedExitSwitch(plan: plan, confirmedExternalWrite: false)
+        runOnWorkQueue(
+            epoch: epoch,
+            onCancel: { [weak self] in
+                Task { @MainActor in self?.busyInstanceIds.remove(instanceId) }
+            },
+            work: { [weak self] in
+                do {
+                    guard let inst = try store.get(id: instanceId) else {
+                        Task { @MainActor in self?.busyInstanceIds.remove(instanceId) }
+                        return
+                    }
+                    let plugin = try reg.loadPlugin(id: inst.pluginId)
+                    let pinned = try sup.readPidState(instanceId: instanceId)
+                    let plan = try engine.planExitSwitch(
+                        plugin: plugin,
+                        instance: inst,
+                        exitName: exitName,
+                        pinnedState: pinned
+                    )
+                    Task { @MainActor in
+                        guard let self else { return }
+                        self.busyInstanceIds.remove(instanceId)
+                        guard self.isUIVisible, self.visibilityEpoch == epoch else { return }
+                        if plan.requiresExternalPersistenceConfirmation {
+                            self.pendingExitSwitchPlan = plan
+                            onNeedsConfirmation?()
+                        } else {
+                            self.executeConfirmedExitSwitch(plan: plan, confirmedExternalWrite: false)
+                        }
+                    }
+                } catch {
+                    Task { @MainActor in
+                        self?.busyInstanceIds.remove(instanceId)
+                        guard let self, self.isUIVisible, self.visibilityEpoch == epoch else { return }
+                        self.errorNotice = "\(error)"
                     }
                 }
-            } catch {
-                Task { @MainActor in
-                    self?.busyInstanceIds.remove(instanceId)
-                    guard let self, self.isUIVisible, self.visibilityEpoch == epoch else { return }
-                    self.errorNotice = "\(error)"
-                }
             }
-        }
+        )
     }
 
     func executeConfirmedExitSwitch(plan: ExitSwitchPlan, confirmedExternalWrite: Bool) {
@@ -141,7 +147,7 @@ extension PiplyViewModel {
         let sup = supervisor
         let engine = capabilityEngine
         let epoch = visibilityEpoch
-        runOnWorkQueue { [weak self] in
+        runOnWorkQueue(epoch: epoch) { [weak self] in
             do {
                 guard let inst = try store.get(id: instanceId) else { return }
                 let plugin = try reg.loadPlugin(id: inst.pluginId)

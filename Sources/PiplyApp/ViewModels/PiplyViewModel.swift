@@ -234,12 +234,23 @@ final class PiplyViewModel {
         }
     }
 
-    func runOnWorkQueue(_ block: @escaping @Sendable () -> Void) {
+    func runOnWorkQueue(
+        epoch: Int? = nil,
+        onCancel: (@Sendable () -> Void)? = nil,
+        work block: @escaping @Sendable () -> Void
+    ) {
         let gate = workerGate
-        guard !gate.isFrozen() else { return }
+        guard !gate.isFrozen() else {
+            onCancel?()
+            return
+        }
         gate.enterWork()
         workQueue.async {
             defer { gate.leaveWork() }
+            if let epoch, !gate.isValid(epoch: epoch) {
+                onCancel?()
+                return
+            }
             block()
         }
     }

@@ -288,6 +288,16 @@ final class CLIIPCRound2Tests: XCTestCase {
         )
         XCTAssertEqual(res2.exitCode, 0)
         XCTAssertEqual(res2.stdout, "d\ne\nf\n")
+
+        // When history exceeds both -n and --max-events, seed newest lines fitting budget (R4-P2-02).
+        let numbered = (1...120).map { "line-\($0)" }.joined(separator: "\n") + "\n"
+        try AtomicFileWriter.writePrivate(Data(numbered.utf8), to: logURL)
+        let res3 = CLIRouter.execute(
+            arguments: ["logs", "lf2", "-n", "10", "-f", "--max-events", "3", "--timeout", "1"],
+            environment: env
+        )
+        XCTAssertEqual(res3.exitCode, 0)
+        XCTAssertEqual(res3.stdout, "line-118\nline-119\nline-120\n")
     }
 
     func testEditorVariableMergeAndCustomAppPath() throws {

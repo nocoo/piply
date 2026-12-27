@@ -190,7 +190,7 @@ extension PiplyViewModel {
         let patterns = plugin.manifest.runtime.logRedactPatterns ?? []
         let signals = plugin.manifest.health.logSignals ?? []
         let epoch = visibilityEpoch
-        runOnWorkQueue { [weak self] in
+        runOnWorkQueue(epoch: epoch) { [weak self] in
             let redactor = LogRedactor(patterns: patterns, signals: signals)
             let tail = try? LogSinkManager.readTail(
                 logURL: logURL,

@@ -19,7 +19,7 @@ extension CLICommands {
 
         let initialLines = seedInitialFollowTail(
             logURL: logURL,
-            maxLines: initialMaxLines,
+            maxLines: min(initialMaxLines, maxEvents),
             offset: &offset,
             lastInode: &lastInode,
             carryover: &carryover

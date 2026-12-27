@@ -222,6 +222,11 @@ public struct InstanceLaunchBuilder: Sendable {
     ) throws -> [String] {
         var vars: [String: String] = [:]
         if case let .none(extraArgs) = instance.configSource {
+            for def in plugin.manifest.runtime.templateVariables ?? [] {
+                if let fallback = def.defaultValue {
+                    vars[def.name] = fallback
+                }
+            }
             for (key, value) in extraArgs {
                 if Self.reservedVariables.contains(key) {
                     throw PiplyError(code: .invalidArgs, message: "Argument '\(key)' is reserved.")

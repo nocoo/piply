@@ -191,7 +191,7 @@ final class IPCHardeningTests: XCTestCase {
             environment: env
         )
         XCTAssertEqual(followPlain.exitCode, 0)
-        XCTAssertTrue(followPlain.stdout.contains("line-one"))
+        XCTAssertTrue(followPlain.stdout.contains("line-two"))
     }
 
     func testDiagnosticsAndDiagnosticSnapshotRoundTrip() throws {

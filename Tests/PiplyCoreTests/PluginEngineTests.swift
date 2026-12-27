@@ -265,7 +265,52 @@ final class PluginEngineTests: XCTestCase {
         XCTAssertEqual(badge?.severity, .ok)
     }
 
-    private static func syntheticManifestJSON(summary: String) -> String {
+    func testArgumentOnlyPluginResolvesManifestDefaultAtLaunch() throws {
+        // Argument-only plugin editor-to-launch round trip resolves manifest defaults (R4-P2-06).
+        let argDefs = [TemplateVariable(name: "ssh_target", type: .string, required: true, defaultValue: "jump.local")]
+        let savedArgs = try TemplateRenderer.mergeAndValidateEditorVariables(
+            definitions: argDefs,
+            existing: [:],
+            editedValues: [:],
+            editedNames: []
+        )
+        XCTAssertTrue(savedArgs.isEmpty)
+        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
+        try paths.ensureDirectories()
+        let dir = paths.pluginsDirectoryURL.appendingPathComponent("arg-def", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let manifestJSON = """
+        {"schemaVersion":1,"id":"arg-def","name":"ArgDef","summary":"ArgDef",
+         "binary":{"executable":"/usr/bin/true","searchPaths":[],"versionArgs":[],"versionStreams":"stdout"},
+         "runtime":{"args":["-D","{{socks_addr}}","{{ssh_target}}"],"configModes":["none"],
+           "templateVariables":[{"name":"ssh_target","type":"string","required":true,"defaultValue":"jump.local"}],
+           "logSink":{"mode":"hostManagedFile","maxRetainedBytes":1048576,"detachedOutputPolicy":"boundedTruncate"}},
+         "proxy":{"protocols":["socks5"],"defaultHost":"127.0.0.1","supportsUDP":false},
+         "health":{"probe":"socks5Handshake","readinessTimeoutSec":5,"logSignals":[]}}
+        """
+        try AtomicFileWriter.writePrivate(Data(manifestJSON.utf8), to: dir.appendingPathComponent("manifest.json"))
+        let reg = PluginRegistry(paths: paths, allowUserDiscoveryInTest: true)
+        let argPlugin = try reg.loadPlugin(id: "arg-def")
+        let inst = InstanceDefinition(
+            id: "arg1",
+            name: "Arg 1",
+            pluginId: "arg-def",
+            configSource: .none(arguments: savedArgs),
+            socksEndpoint: HostPort(host: "127.0.0.1", port: 47962),
+            executableOverride: "/usr/bin/true"
+        )
+        let prep = try InstanceLaunchBuilder(paths: paths, ownerTag: "cli").prepare(
+            instance: inst,
+            plugin: argPlugin,
+            exePath: "/usr/bin/true",
+            generation: 1
+        )
+        XCTAssertTrue(prep.spawnRequest.arguments.contains("jump.local"))
+    }
+}
+
+private extension PluginEngineTests {
+    static func syntheticManifestJSON(summary: String) -> String {
         """
         {
           "schemaVersion": 1,
