@@ -12,22 +12,22 @@ extension InstanceSupervisor {
         if error.code == .ambiguousTarget {
             updated.state = .ambiguous
             try? writePidState(updated)
+            restoreSupervisionWatcher(record: updated, identity: identity)
             return
         }
         updated.state = prevState
         try? writePidState(updated)
-        if ownerTag == "app" && prevState == .running {
-            if isDirectChild(identity.pid) {
-                watchIfAppOwner(instanceId: record.instanceId, generation: record.generation, identity: identity)
-            } else {
-                reaper.watchAdoptedProcess(
-                    instanceId: record.instanceId,
-                    generation: record.generation,
-                    identity: identity
-                ) { [weak self] id, gen, watchedIdent, kind in
-                    self?.handleProcessExit(instanceId: id, generation: gen, identity: watchedIdent, exitKind: kind)
-                }
-            }
+        if prevState == .running {
+            restoreSupervisionWatcher(record: updated, identity: identity)
+        }
+    }
+
+    private func restoreSupervisionWatcher(record: RuntimePidState, identity: ProcessIdentity) {
+        guard ownerTag == "app" else { return }
+        if isDirectChild(identity.pid) {
+            watchIfAppOwner(instanceId: record.instanceId, generation: record.generation, identity: identity)
+        } else {
+            watchAdoptedIfAppOwner(instanceId: record.instanceId, generation: record.generation, identity: identity)
         }
     }
 
@@ -98,6 +98,9 @@ extension InstanceSupervisor {
             guard let current = try? readPidState(instanceId: instanceId),
                   current.generation == generation,
                   current.identity?.matchesStableIdentity(identity) == true else { return }
+            if current.state == .ambiguous {
+                guard inspector.observeProcess(pid: identity.pid) == .gone else { return }
+            }
             exitedRecord = current
             cleanupIfMatches(current)
         }
@@ -157,9 +160,55 @@ extension InstanceSupervisor {
         clearBackoffFlag(instanceId: instanceId)
         do {
             _ = try startInternal(instanceId: instanceId, expectedRetryEpoch: expectedEpoch)
+        } catch let err as PiplyError {
+            if isTransientRetryLaunchFailure(err) {
+                rescheduleAfterTransientRetryFailure(instanceId: instanceId, expectedEpoch: expectedEpoch)
+            }
+            notifyObserver()
         } catch {
+            rescheduleAfterTransientRetryFailure(instanceId: instanceId, expectedEpoch: expectedEpoch)
             notifyObserver()
         }
+    }
+
+    private func isTransientRetryLaunchFailure(_ error: PiplyError) -> Bool {
+        switch error.code {
+        case .runtimeError, .portConflict, .gracefulTimeout, .indeterminate:
+            return true
+        case .requestConflict, .ambiguousTarget, .notFound, .invalidArgs,
+             .untrustedPlugin, .forbiddenBind, .permissionDenied, .identityUnverified,
+             .unsupportedSchemaVersion, .corruptData, .socketPathTooLong, .capabilityUnsupported:
+            return false
+        }
+    }
+
+    private func rescheduleAfterTransientRetryFailure(instanceId: String, expectedEpoch: UInt64) {
+        guard enableAutoRetry, ownerTag == "app", !isShuttingDown() else { return }
+        guard let instance = try? instanceStore.get(id: instanceId),
+              instance.desiredState == .running else { return }
+        let now = clock()
+        stateLock.lock()
+        guard !shuttingDown, (retryEpochs[instanceId] ?? 0) == expectedEpoch else {
+            stateLock.unlock()
+            return
+        }
+        var policy = retryPolicies[instanceId] ?? BackoffPolicy()
+        let delay = policy.nextDelay(now: now, isDeterministicFailure: false)
+        retryPolicies[instanceId] = policy
+        guard let baseDelay = delay else {
+            backoffInstances.remove(instanceId)
+            stateLock.unlock()
+            return
+        }
+        retryTimers[instanceId]?.cancel()
+        backoffInstances.insert(instanceId)
+        let jittered = max(0.05, baseDelay * Double.random(in: 0.85...1.15))
+        let item = DispatchWorkItem { [weak self] in
+            self?.runScheduledRetry(instanceId: instanceId, expectedEpoch: expectedEpoch)
+        }
+        retryTimers[instanceId] = item
+        stateLock.unlock()
+        retryQueue.asyncAfter(deadline: .now() + jittered, execute: item)
     }
 
     func isDeterministicExit(

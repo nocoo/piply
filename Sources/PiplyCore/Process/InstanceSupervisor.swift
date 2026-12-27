@@ -52,6 +52,7 @@ public final class InstanceSupervisor: @unchecked Sendable {
     var retryEpochs: [String: UInt64] = [:]
     var backoffInstances: Set<String> = []
     var shuttingDown = false
+    var beforeSpawnHook: (@Sendable () -> Void)?
     var beforeStartCommitHook: (@Sendable () -> Void)?
 
     public init(
@@ -136,10 +137,14 @@ public final class InstanceSupervisor: @unchecked Sendable {
     }
 
     public func start(instanceId: String) throws -> RuntimePidState {
-        try startInternal(instanceId: instanceId, expectedRetryEpoch: nil)
+        try startInternal(instanceId: instanceId, expectedRetryEpoch: nil, expectedRowUid: nil)
     }
 
-    func startInternal(instanceId: String, expectedRetryEpoch: UInt64?) throws -> RuntimePidState {
+    func startInternal(
+        instanceId: String,
+        expectedRetryEpoch: UInt64?,
+        expectedRowUid: String? = nil
+    ) throws -> RuntimePidState {
         try paths.ensureDirectories()
         guard !isShuttingDown() else {
             throw PiplyError(code: .requestConflict, message: "Owner is shutting down; start rejected.")
@@ -148,7 +153,11 @@ public final class InstanceSupervisor: @unchecked Sendable {
             invalidateRetry(instanceId: instanceId)
         }
         // Phase 1: Reserve under strict lock order (registry.lock -> inst-<id>.lock), then release registry for I/O.
-        let reservation = try reserveStart(instanceId: instanceId, expectedRetryEpoch: expectedRetryEpoch)
+        let reservation = try reserveStart(
+            instanceId: instanceId,
+            expectedRetryEpoch: expectedRetryEpoch,
+            expectedRowUid: expectedRowUid
+        )
         if let reused = reservation.reusedRecord {
             notifyObserver()
             return reused
@@ -156,23 +165,28 @@ public final class InstanceSupervisor: @unchecked Sendable {
         guard let prepared = reservation.prepared else {
             throw PiplyError(code: .runtimeError, message: "Missing launch preparation for '\(instanceId)'.")
         }
+        beforeSpawnHook?()
         let livePending = try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
             try executeSpawnAndReadiness(
-                instance: reservation.instance,
-                plugin: reservation.plugin,
-                prepared: prepared
+                reservation: reservation,
+                prepared: prepared,
+                expectedRetryEpoch: expectedRetryEpoch
             )
         }
-        beforeStartCommitHook?()
-        // Phase 3: Conditional commit under strict lock order (registry.lock -> inst-<id>.lock).
-        let committed = try commitStartedLaunch(
-            reservation: reservation,
-            record: livePending.record,
-            liveIdentity: livePending.identity,
-            expectedRetryEpoch: expectedRetryEpoch
-        )
-        notifyObserver()
-        return committed
+        // Unified post-spawn owner: every commit/hook/IO error unwinds outside registry.lock (R3-P1-01/02).
+        do {
+            beforeStartCommitHook?()
+            let committed = try commitStartedLaunch(
+                reservation: reservation,
+                livePending: livePending,
+                expectedRetryEpoch: expectedRetryEpoch
+            )
+            notifyObserver()
+            return committed
+        } catch {
+            unwindPostSpawnOutsideRegistry(instanceId: instanceId, livePending: livePending)
+            throw error
+        }
     }
 
     public func stop(
@@ -193,8 +207,11 @@ public final class InstanceSupervisor: @unchecked Sendable {
         timeoutSec: Int? = nil,
         gracefulControlQuit: ((RuntimePidState) -> Bool)? = nil
     ) throws -> RuntimePidState {
+        guard let target = try instanceStore.get(id: instanceId) else {
+            throw PiplyError(code: .notFound, message: "Instance '\(instanceId)' not found.")
+        }
         try stop(instanceId: instanceId, timeoutSec: timeoutSec, gracefulControlQuit: gracefulControlQuit)
-        return try start(instanceId: instanceId)
+        return try startInternal(instanceId: instanceId, expectedRetryEpoch: nil, expectedRowUid: target.rowUid)
     }
 
     public func stopAndRemove(
@@ -202,9 +219,12 @@ public final class InstanceSupervisor: @unchecked Sendable {
         timeoutSec: Int? = nil,
         gracefulControlQuit: ((RuntimePidState) -> Bool)? = nil
     ) throws -> InstanceDefinition {
+        guard let target = try instanceStore.get(id: instanceId) else {
+            throw PiplyError(code: .notFound, message: "Instance '\(instanceId)' not found.")
+        }
         try stop(instanceId: instanceId, timeoutSec: timeoutSec, gracefulControlQuit: gracefulControlQuit)
-        // Strict lock order: registry.lock -> inst-<id>.lock; retain generation file so recreated IDs stay monotonic.
-        let removed = try instanceStore.removeIf(id: instanceId) {
+        // Strict lock order: registry.lock -> inst-<id>.lock; guard rowUid so remove+recreate cannot be deleted.
+        let removed = try instanceStore.removeIf(id: instanceId, expectedRowUid: target.rowUid) {
             try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
                 if let residual = try readPidState(instanceId: instanceId) {
                     throw PiplyError(

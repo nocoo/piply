@@ -27,13 +27,14 @@ public struct DarwinProcessInspector: ProcessInspecting {
         }
         var pathBuf = [CChar](repeating: 0, count: Self.maxPathLength)
         let pathLen = proc_pidpath(pid, &pathBuf, UInt32(pathBuf.count))
-        let exePath: String
-        if pathLen > 0 {
-            exePath = pathBuf.withUnsafeBufferPointer { ptr in
-                ptr.baseAddress.map { String(cString: $0) } ?? ""
+        guard pathLen > 0,
+              let exePath = pathBuf.withUnsafeBufferPointer({ $0.baseAddress.map { String(cString: $0) } }),
+              !exePath.isEmpty else {
+            // Missing executable path on a live PID is inconclusive, never a stable-identity mismatch (R3-P1-04).
+            if isZombieViaSysctl(pid: pid) || (kill(pid, 0) == -1 && errno == ESRCH) {
+                return .gone
             }
-        } else {
-            exePath = ""
+            return .unknown
         }
         let startUs = Int64(bsdInfo.pbi_start_tvsec) * 1_000_000 + Int64(bsdInfo.pbi_start_tvusec)
         let pgid = getpgid(pid)

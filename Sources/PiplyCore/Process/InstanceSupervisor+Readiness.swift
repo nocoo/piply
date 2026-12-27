@@ -12,28 +12,34 @@ extension InstanceSupervisor {
         // briefly wait for the path to transition away from the pre-exec parent image.
         let settleDeadline = Date().addingTimeInterval(0.5)
         while true {
-            guard let live = inspector.liveIdentity(pid: pid) else {
+            switch inspector.observeProcess(pid: pid) {
+            case .gone:
                 throw PiplyError(code: .runtimeError, message: "Process \(pid) exited immediately after exec.")
+            case .unknown:
+                if Date() >= settleDeadline {
+                    throw PiplyError(code: .runtimeError, message: "Unable to observe executable path after exec.")
+                }
+                Thread.sleep(forTimeInterval: 0.005)
+                continue
+            case let .alive(live):
+                guard live.matchesProcessInstance(preIdentity) else {
+                    throw PiplyError(
+                        code: .runtimeError,
+                        message: "Process \(pid) identity changed unexpectedly after exec."
+                    )
+                }
+                let observedResolved = URL(fileURLWithPath: live.executablePath).resolvingSymlinksInPath().path
+                let matched = allowed.contains(observedResolved) || allowed.contains(live.executablePath)
+                if matched {
+                    return live
+                }
+                let stillPreExecImage = live.executablePath == preIdentity.executablePath
+                if !stillPreExecImage || Date() >= settleDeadline {
+                    let msg = "Observed executable '\(live.executablePath)' does not match '\(expectedExecutable)'."
+                    throw PiplyError(code: .runtimeError, message: msg)
+                }
+                Thread.sleep(forTimeInterval: 0.005)
             }
-            guard live.matchesProcessInstance(preIdentity) else {
-                throw PiplyError(
-                    code: .runtimeError,
-                    message: "Process \(pid) identity changed unexpectedly after exec."
-                )
-            }
-            let observedResolved = URL(fileURLWithPath: live.executablePath).resolvingSymlinksInPath().path
-            let matched = !live.executablePath.isEmpty
-                && (allowed.contains(observedResolved) || allowed.contains(live.executablePath))
-            if matched {
-                return live
-            }
-            let stillPreExecImage = live.executablePath.isEmpty
-                || live.executablePath == preIdentity.executablePath
-            if !stillPreExecImage || Date() >= settleDeadline {
-                let msg = "Observed executable '\(live.executablePath)' does not match '\(expectedExecutable)'."
-                throw PiplyError(code: .runtimeError, message: msg)
-            }
-            Thread.sleep(forTimeInterval: 0.005)
         }
     }
 
@@ -127,17 +133,51 @@ extension InstanceSupervisor {
         }
     }
 
+    func verifyLiveOwnershipAndBindPolicy(
+        instance: InstanceDefinition,
+        plugin: LoadedPlugin,
+        identity: ProcessIdentity
+    ) throws {
+        try assertProcessStillAlive(instanceId: instance.id, identity: identity)
+        guard let sockets = inspector.inspectListeningSockets(pid: identity.pid) else {
+            throw PiplyError(
+                code: .runtimeError,
+                message: "Unable to inspect listening sockets for '\(instance.id)' before commit."
+            )
+        }
+        try BindAuditor.audit(
+            sockets: sockets,
+            policy: instance.bindPolicy,
+            socksPort: instance.socksEndpoint.port,
+            privatePorts: collectPrivatePorts(for: instance)
+        )
+        if plugin.manifest.health.probe == "socks5Handshake" {
+            guard hasExactSOCKSListener(
+                sockets: sockets,
+                endpoint: instance.socksEndpoint,
+                policy: instance.bindPolicy
+            ) else {
+                throw PiplyError(
+                    code: .runtimeError,
+                    message: "Instance '\(instance.id)' lost required SOCKS5 listener before commit."
+                )
+            }
+        }
+    }
+
     private func verifySOCKSGreetingAndReaudit(
         instance: InstanceDefinition,
         identity: ProcessIdentity,
         privatePorts: Set<Int>,
         deadline: Date
     ) throws -> Bool {
-        let remainingMs = max(200, min(1500, Int(deadline.timeIntervalSinceNow * 1000)))
+        let rawRemainingMs = Int(deadline.timeIntervalSinceNow * 1000)
+        guard rawRemainingMs > 0 else { return false }
+        let probeTimeoutMs = min(1500, rawRemainingMs)
         let report = SOCKS5Verifier(ownershipChecker: inspector).probe(
             endpoint: instance.socksEndpoint,
             expectedPid: identity.pid,
-            options: SOCKS5ProbeOptions(timeoutMs: remainingMs)
+            options: SOCKS5ProbeOptions(timeoutMs: probeTimeoutMs)
         )
         guard report.listenerOwnership.status == .ok,
               report.greeting.status == .ok || report.greeting.status == .authRequired else {

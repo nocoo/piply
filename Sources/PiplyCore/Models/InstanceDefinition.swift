@@ -157,6 +157,8 @@ public enum ConfigSource: Sendable, Codable, Equatable {
 
 public struct InstanceDefinition: Sendable, Codable, Equatable, Identifiable {
     public var id: String
+    public var rowUid: String?
+    public var rowVersion: Int?
     public var name: String
     public var pluginId: String
     public var configSource: ConfigSource
@@ -179,9 +181,13 @@ public struct InstanceDefinition: Sendable, Codable, Equatable, Identifiable {
         bindPolicy: BindPolicy = .loopbackOnly,
         autoStart: Bool = false,
         desiredState: DesiredState = .stopped,
-        executableOverride: String? = nil
+        executableOverride: String? = nil,
+        rowUid: String? = nil,
+        rowVersion: Int? = nil
     ) {
         self.id = id
+        self.rowUid = rowUid
+        self.rowVersion = rowVersion
         self.name = name
         self.pluginId = pluginId
         self.configSource = configSource
@@ -192,6 +198,32 @@ public struct InstanceDefinition: Sendable, Codable, Equatable, Identifiable {
         self.autoStart = autoStart
         self.desiredState = desiredState
         self.executableOverride = executableOverride
+    }
+
+    public mutating func stampRowIdentity(preserving existing: InstanceDefinition?) {
+        if let uid = existing?.rowUid {
+            rowUid = uid
+        } else {
+            rowUid = UUID().uuidString.lowercased()
+        }
+        if let ver = existing?.rowVersion {
+            rowVersion = ver + 1
+        } else {
+            rowVersion = 1
+        }
+    }
+
+    public func matchesLaunchContract(_ other: InstanceDefinition) -> Bool {
+        id == other.id
+            && rowUid == other.rowUid
+            && rowVersion == other.rowVersion
+            && pluginId == other.pluginId
+            && configSource == other.configSource
+            && socksEndpoint == other.socksEndpoint
+            && metricsEndpoint == other.metricsEndpoint
+            && controlEndpoint == other.controlEndpoint
+            && bindPolicy == other.bindPolicy
+            && executableOverride == other.executableOverride
     }
 
     public func validate() throws {

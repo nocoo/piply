@@ -12,15 +12,23 @@ struct StartReservation {
 struct VerifiedPendingLaunch {
     let record: RuntimePidState
     let identity: ProcessIdentity
+    let deadline: Date
 }
 
 extension InstanceSupervisor {
-    func reserveStart(instanceId: String, expectedRetryEpoch: UInt64?) throws -> StartReservation {
+    func reserveStart(
+        instanceId: String,
+        expectedRetryEpoch: UInt64?,
+        expectedRowUid: String?
+    ) throws -> StartReservation {
         try instanceStore.withRegistryTransaction { file, persist in
             guard let idx = file.instances.firstIndex(where: { $0.id == instanceId }) else {
                 throw PiplyError(code: .notFound, message: "Instance '\(instanceId)' not found.")
             }
             let instance = file.instances[idx]
+            if let expectedRowUid, instance.rowUid != expectedRowUid {
+                throw PiplyError(code: .requestConflict, message: "Instance '\(instanceId)' was replaced concurrently.")
+            }
             try verifyRetryReservation(instance: instance, expectedRetryEpoch: expectedRetryEpoch)
             if let existing = try readPidState(instanceId: instanceId), existing.state == .ambiguous {
                 throw PiplyError(
@@ -37,7 +45,10 @@ extension InstanceSupervisor {
             return try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
                 if let reused = try checkReusableRunningRecord(instanceId: instanceId) {
                     if file.instances[idx].desiredState != .running {
-                        file.instances[idx].desiredState = .running
+                        var nextRow = file.instances[idx]
+                        nextRow.desiredState = .running
+                        nextRow.stampRowIdentity(preserving: file.instances[idx])
+                        file.instances[idx] = nextRow
                         file.revision += 1
                         try persist(file)
                     }
@@ -74,12 +85,6 @@ extension InstanceSupervisor {
         exePath: String,
         revision: Int
     ) throws -> StartReservation {
-        if isPortOccupiedExternally(endpoint: instance.socksEndpoint) {
-            throw PiplyError(
-                code: .portConflict,
-                message: "SOCKS port \(instance.socksEndpoint.displayString) is already in use."
-            )
-        }
         let generation = try nextGeneration(instanceId: instance.id)
         let prepared = try launchBuilder.prepare(
             instance: instance,
@@ -87,7 +92,14 @@ extension InstanceSupervisor {
             exePath: exePath,
             generation: generation
         )
-        try writePidState(prepared.startingRecord)
+        do {
+            try writePidState(prepared.startingRecord)
+        } catch {
+            if let rendered = prepared.startingRecord.renderedConfigPath {
+                try? FileManager.default.removeItem(atPath: rendered)
+            }
+            throw error
+        }
         return StartReservation(
             instance: instance,
             plugin: plugin,
@@ -135,41 +147,31 @@ extension InstanceSupervisor {
     }
 
     func executeSpawnAndReadiness(
-        instance: InstanceDefinition,
-        plugin: LoadedPlugin,
-        prepared: PreparedLaunch
+        reservation: StartReservation,
+        prepared: PreparedLaunch,
+        expectedRetryEpoch: UInt64?
     ) throws -> VerifiedPendingLaunch {
+        let instance = reservation.instance
+        let plugin = reservation.plugin
         let starting = prepared.startingRecord
-        let pending: PendingGatedProcess
-        do {
-            pending = try spawner.begin(request: prepared.spawnRequest)
-        } catch {
+        // Revalidate reservation under inst lock BEFORE spawning so a concurrent Stop cancels without exec (R3-P1-03).
+        try validateActiveReservationBeforeSpawn(
+            reservation: reservation,
+            starting: starting,
+            expectedRetryEpoch: expectedRetryEpoch
+        )
+        if isPortOccupiedExternally(endpoint: instance.socksEndpoint) {
             cleanupIfMatches(starting)
-            throw error
+            throw PiplyError(
+                code: .portConflict,
+                message: "SOCKS port \(instance.socksEndpoint.displayString) is already in use."
+            )
         }
-        guard let preIdentity = inspector.liveIdentity(pid: pending.pid) else {
-            spawner.abort(pending: pending)
-            cleanupIfMatches(starting)
-            throw PiplyError(code: .runtimeError, message: "Unable to read kernel identity for spawned child.")
-        }
-        var record = populateIdentity(starting, from: preIdentity, executable: prepared.spawnRequest.executablePath)
-        record.state = .pendingExec
-        do {
-            try writePidState(record)
-            try spawner.commit(pending: pending)
-        } catch {
-            spawner.abort(pending: pending)
-            recordDirectChild(pending.pid)
-            rollbackPostExec(identity: preIdentity, record: record, matchExecutable: false)
-            throw error
-        }
-        recordDirectChild(pending.pid)
-
-        let timeoutSec = resolveReadinessTimeout(for: plugin)
-        let deadline = Date().addingTimeInterval(timeoutSec)
+        var (record, preIdentity) = try spawnGatedAndCommit(starting: starting, request: prepared.spawnRequest)
+        let deadline = Date().addingTimeInterval(resolveReadinessTimeout(for: plugin))
         do {
             let liveAfter = try verifyPostExecIdentity(
-                pid: pending.pid,
+                pid: preIdentity.pid,
                 preIdentity: preIdentity,
                 expectedExecutable: prepared.spawnRequest.executablePath
             )
@@ -182,10 +184,70 @@ extension InstanceSupervisor {
                 identity: liveAfter,
                 deadline: deadline
             )
-            return VerifiedPendingLaunch(record: record, identity: liveAfter)
+            return VerifiedPendingLaunch(record: record, identity: liveAfter, deadline: deadline)
         } catch {
             rollbackPostExec(identity: preIdentity, record: record, matchExecutable: false)
             throw error
+        }
+    }
+
+    private func spawnGatedAndCommit(
+        starting: RuntimePidState,
+        request: GatedSpawnRequest
+    ) throws -> (RuntimePidState, ProcessIdentity) {
+        let pending: PendingGatedProcess
+        do {
+            pending = try spawner.begin(request: request)
+        } catch {
+            cleanupIfMatches(starting)
+            throw error
+        }
+        guard let preIdentity = inspector.liveIdentity(pid: pending.pid) else {
+            spawner.abort(pending: pending)
+            cleanupIfMatches(starting)
+            throw PiplyError(code: .runtimeError, message: "Unable to read kernel identity for spawned child.")
+        }
+        var record = populateIdentity(starting, from: preIdentity, executable: request.executablePath)
+        record.state = .pendingExec
+        do {
+            try writePidState(record)
+            try spawner.commit(pending: pending)
+        } catch {
+            spawner.abort(pending: pending)
+            recordDirectChild(pending.pid)
+            rollbackPostExec(identity: preIdentity, record: record, matchExecutable: false)
+            throw error
+        }
+        recordDirectChild(pending.pid)
+        return (record, preIdentity)
+    }
+
+    private func validateActiveReservationBeforeSpawn(
+        reservation: StartReservation,
+        starting: RuntimePidState,
+        expectedRetryEpoch: UInt64?
+    ) throws {
+        let id = reservation.instance.id
+        guard !isShuttingDown(),
+              let currentRec = try readPidState(instanceId: id),
+              currentRec.state == .starting,
+              currentRec.operationId == starting.operationId,
+              currentRec.launchId == starting.launchId,
+              currentRec.generation == starting.generation else {
+            throw PiplyError(code: .requestConflict, message: "Start reservation for '\(id)' was cancelled.")
+        }
+        if let expected = expectedRetryEpoch, currentRetryEpoch(id) != expected {
+            cleanupIfMatches(starting)
+            throw PiplyError(code: .requestConflict, message: "Automatic retry for '\(id)' was superseded.")
+        }
+        guard let latest = try instanceStore.get(id: id),
+              latest.matchesLaunchContract(reservation.instance) else {
+            cleanupIfMatches(starting)
+            throw PiplyError(code: .requestConflict, message: "Instance '\(id)' changed before spawn.")
+        }
+        if expectedRetryEpoch != nil && latest.desiredState != .running {
+            cleanupIfMatches(starting)
+            throw PiplyError(code: .requestConflict, message: "Automatic retry for '\(id)' cancelled by stop.")
         }
     }
 
@@ -197,42 +259,87 @@ extension InstanceSupervisor {
 
     func commitStartedLaunch(
         reservation: StartReservation,
-        record: RuntimePidState,
-        liveIdentity: ProcessIdentity,
+        livePending: VerifiedPendingLaunch,
         expectedRetryEpoch: UInt64?
     ) throws -> RuntimePidState {
         let id = reservation.instance.id
+        let record = livePending.record
+        let liveIdentity = livePending.identity
         return try instanceStore.withRegistryTransaction { file, persist in
             try FileLock.withLock(at: paths.instanceLockURL(for: id)) {
                 guard let currentRec = try readPidState(instanceId: id),
                       currentRec.operationId == record.operationId,
+                      currentRec.launchId == record.launchId,
                       currentRec.generation == record.generation else {
                     throw PiplyError(code: .requestConflict, message: "Launch '\(id)' was superseded before commit.")
                 }
-                var retryValid = true
-                if let expected = expectedRetryEpoch {
-                    retryValid = currentRetryEpoch(id) == expected
-                        && file.instances.first { $0.id == id }?.desiredState == .running
-                }
                 guard !isShuttingDown(),
-                      retryValid,
-                      file.revision == reservation.expectedRevision,
-                      let idx = file.instances.firstIndex(where: { $0.id == id }) else {
-                    rollbackPostExec(identity: liveIdentity, record: record, matchExecutable: false)
+                      let idx = file.instances.firstIndex(where: { $0.id == id }),
+                      file.instances[idx].matchesLaunchContract(reservation.instance) else {
                     throw PiplyError(
                         code: .requestConflict,
                         message: "Instance '\(id)' changed or owner began shutdown during start."
                     )
                 }
-                var committed = record
-                committed.state = .running
-                try writePidState(committed)
-                file.instances[idx].desiredState = .running
-                file.revision += 1
-                try persist(file)
-                watchIfAppOwner(instanceId: id, generation: committed.generation, identity: liveIdentity)
-                return committed
+                if let expected = expectedRetryEpoch,
+                   currentRetryEpoch(id) != expected || file.instances[idx].desiredState != .running {
+                    throw PiplyError(code: .requestConflict, message: "Automatic retry '\(id)' superseded at commit.")
+                }
+                // Re-verify deadline, live identity, and listener ownership right before publication (R3-P1-01).
+                guard Date() < livePending.deadline else {
+                    let msg = "Readiness deadline expired before commit for '\(id)'."
+                    throw PiplyError(code: .runtimeError, message: msg)
+                }
+                try verifyLiveOwnershipAndBindPolicy(
+                    instance: reservation.instance,
+                    plugin: reservation.plugin,
+                    identity: liveIdentity
+                )
+                return try persistCommittedRunningLocked(
+                    file: &file,
+                    index: idx,
+                    record: record,
+                    liveIdentity: liveIdentity,
+                    persist: persist
+                )
             }
+        }
+    }
+
+    private func persistCommittedRunningLocked(
+        file: inout InstanceRegistryFile,
+        index idx: Int,
+        record: RuntimePidState,
+        liveIdentity: ProcessIdentity,
+        persist: (InstanceRegistryFile) throws -> Void
+    ) throws -> RuntimePidState {
+        let previousRow = file.instances[idx]
+        var runningRow = previousRow
+        runningRow.desiredState = .running
+        runningRow.stampRowIdentity(preserving: previousRow)
+        file.instances[idx] = runningRow
+        file.revision += 1
+        try persist(file)
+        var committed = record
+        committed.state = .running
+        do {
+            try writePidState(committed)
+        } catch {
+            var revertedRow = file.instances[idx]
+            revertedRow.desiredState = previousRow.desiredState
+            revertedRow.stampRowIdentity(preserving: file.instances[idx])
+            file.instances[idx] = revertedRow
+            file.revision += 1
+            try? persist(file)
+            throw error
+        }
+        watchIfAppOwner(instanceId: record.instanceId, generation: committed.generation, identity: liveIdentity)
+        return committed
+    }
+
+    func unwindPostSpawnOutsideRegistry(instanceId: String, livePending: VerifiedPendingLaunch) {
+        try? FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
+            rollbackPostExec(identity: livePending.identity, record: livePending.record, matchExecutable: false)
         }
     }
 
@@ -310,7 +417,10 @@ extension InstanceSupervisor {
                         )
                     }
                 }
-                file.instances[idx].desiredState = .stopped
+                var stoppedRow = file.instances[idx]
+                stoppedRow.desiredState = .stopped
+                stoppedRow.stampRowIdentity(preserving: file.instances[idx])
+                file.instances[idx] = stoppedRow
                 file.revision += 1
                 try persist(file)
             }
@@ -319,7 +429,12 @@ extension InstanceSupervisor {
 
     func reconcileLocked(instanceId: String) throws {
         guard let record = try readPidState(instanceId: instanceId) else { return }
-        if record.state == .ambiguous { return }
+        if record.state == .ambiguous {
+            if let ident = record.identity {
+                watchAdoptedIfAppOwner(instanceId: instanceId, generation: record.generation, identity: ident)
+            }
+            return
+        }
         // Under owner.lock, any residual starting/pendingExec belongs to an interrupted previous owner (R2-P1-04).
         if record.state == .starting || record.state == .pendingExec {
             if let pid = record.pid, inspector.observeProcess(pid: pid) == .gone {
@@ -328,6 +443,9 @@ extension InstanceSupervisor {
                 var quarantined = record
                 quarantined.state = .ambiguous
                 try writePidState(quarantined)
+                if let ident = record.identity {
+                    watchAdoptedIfAppOwner(instanceId: instanceId, generation: record.generation, identity: ident)
+                }
             }
             return
         }
@@ -337,19 +455,24 @@ extension InstanceSupervisor {
         }
         switch inspector.observeProcess(pid: ident.pid) {
         case let .alive(live) where live.matchesStableIdentity(ident):
-            reaper.watchAdoptedProcess(
-                instanceId: instanceId,
-                generation: record.generation,
-                identity: ident
-            ) { [weak self] id, gen, watchedIdent, kind in
-                self?.handleProcessExit(instanceId: id, generation: gen, identity: watchedIdent, exitKind: kind)
-            }
+            watchAdoptedIfAppOwner(instanceId: instanceId, generation: record.generation, identity: ident)
         case .unknown:
             var quarantined = record
             quarantined.state = .ambiguous
             try writePidState(quarantined)
+            watchAdoptedIfAppOwner(instanceId: instanceId, generation: record.generation, identity: ident)
         case .gone, .alive:
             cleanupIfMatches(record)
+        }
+    }
+
+    func watchAdoptedIfAppOwner(instanceId: String, generation: Int, identity: ProcessIdentity) {
+        reaper.watchAdoptedProcess(
+            instanceId: instanceId,
+            generation: generation,
+            identity: identity
+        ) { [weak self] id, gen, watchedIdent, kind in
+            self?.handleProcessExit(instanceId: id, generation: gen, identity: watchedIdent, exitKind: kind)
         }
     }
 }

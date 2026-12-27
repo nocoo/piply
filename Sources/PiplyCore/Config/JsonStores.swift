@@ -135,14 +135,16 @@ public struct InstanceStore: Sendable {
     }
 
     public func create(_ instance: InstanceDefinition) throws {
-        try instance.validate()
+        var created = instance
+        created.stampRowIdentity(preserving: nil)
+        try created.validate()
         try FileLock.withLock(at: paths.registryLockURL) {
             var file = try loadFile()
-            if file.instances.contains(where: { $0.id == instance.id }) {
-                throw PiplyError(code: .invalidArgs, message: "Instance '\(instance.id)' already exists.")
+            if file.instances.contains(where: { $0.id == created.id }) {
+                throw PiplyError(code: .invalidArgs, message: "Instance '\(created.id)' already exists.")
             }
-            try checkEndpointCollisions(candidate: instance, existing: file.instances)
-            file.instances.append(instance)
+            try checkEndpointCollisions(candidate: created, existing: file.instances)
+            file.instances.append(created)
             file.instances.sort { $0.id < $1.id }
             file.revision += 1
             try writeFile(file)
@@ -155,10 +157,13 @@ public struct InstanceStore: Sendable {
             var file = try loadFile()
             let others = file.instances.filter { $0.id != instance.id }
             try checkEndpointCollisions(candidate: instance, existing: others)
+            var next = instance
             if let idx = file.instances.firstIndex(where: { $0.id == instance.id }) {
-                file.instances[idx] = instance
+                next.stampRowIdentity(preserving: file.instances[idx])
+                file.instances[idx] = next
             } else {
-                file.instances.append(instance)
+                next.stampRowIdentity(preserving: nil)
+                file.instances.append(next)
             }
             file.instances.sort { $0.id < $1.id }
             file.revision += 1
@@ -178,6 +183,7 @@ public struct InstanceStore: Sendable {
             }
             var updated = file.instances[idx]
             try transform(&updated)
+            updated.stampRowIdentity(preserving: file.instances[idx])
             try updated.validate()
             let others = file.instances.filter { $0.id != id }
             try checkEndpointCollisions(candidate: updated, existing: others)
@@ -221,19 +227,32 @@ public struct InstanceStore: Sendable {
                     )
                 }
             }
-            file.instances[idx].desiredState = state
+            var nextRow = file.instances[idx]
+            nextRow.desiredState = state
+            nextRow.stampRowIdentity(preserving: file.instances[idx])
+            file.instances[idx] = nextRow
             file.revision += 1
             try writeFile(file)
         }
     }
 
-    public func removeIf(id: String, guard check: () throws -> Void) throws -> InstanceDefinition {
+    public func removeIf(
+        id: String,
+        expectedRowUid: String? = nil,
+        guard check: () throws -> Void
+    ) throws -> InstanceDefinition {
         try FileLock.withLock(at: paths.registryLockURL) {
-            try check()
             var file = try loadFile()
             guard let idx = file.instances.firstIndex(where: { $0.id == id }) else {
                 throw PiplyError(code: .notFound, message: "Instance '\(id)' not found.")
             }
+            if let expectedRowUid, file.instances[idx].rowUid != expectedRowUid {
+                throw PiplyError(
+                    code: .requestConflict,
+                    message: "Instance '\(id)' was replaced concurrently before removal."
+                )
+            }
+            try check()
             let removed = file.instances.remove(at: idx)
             file.revision += 1
             try writeFile(file)
@@ -258,9 +277,11 @@ public struct InstanceStore: Sendable {
             guard let idx = file.instances.firstIndex(where: { $0.id == instance.id }) else {
                 throw PiplyError(code: .notFound, message: "Instance '\(instance.id)' no longer exists.")
             }
+            var updated = instance
+            updated.stampRowIdentity(preserving: file.instances[idx])
             let others = file.instances.filter { $0.id != instance.id }
-            try checkEndpointCollisions(candidate: instance, existing: others)
-            file.instances[idx] = instance
+            try checkEndpointCollisions(candidate: updated, existing: others)
+            file.instances[idx] = updated
             file.instances.sort { $0.id < $1.id }
             file.revision += 1
             try writeFile(file)
@@ -280,16 +301,35 @@ public struct InstanceStore: Sendable {
         }
     }
 
+    /// Single-pass O(N) integrity validation for duplicate IDs and cross-role endpoint collisions.
     private func validateRegistryIntegrity(_ instances: [InstanceDefinition]) throws {
         var seenIds: Set<String> = []
-        var checked: [InstanceDefinition] = []
+        seenIds.reserveCapacity(instances.count)
+        var tcpOwners: [Int: String] = [:]
+        var unixOwners: [String: String] = [:]
         for inst in instances {
             try inst.validate()
             if !seenIds.insert(inst.id).inserted {
                 throw PiplyError(code: .corruptData, message: "Duplicate instance ID '\(inst.id)' in instances.json.")
             }
-            try checkEndpointCollisions(candidate: inst, existing: checked)
-            checked.append(inst)
+            for port in occupiedTCPPorts(for: inst).sorted() {
+                if let owner = tcpOwners[port] {
+                    throw PiplyError(
+                        code: .portConflict,
+                        message: "TCP port \(port) is already assigned to instance '\(owner)'."
+                    )
+                }
+                tcpOwners[port] = inst.id
+            }
+            if let unix = unixControlPath(for: inst) {
+                if let owner = unixOwners[unix] {
+                    throw PiplyError(
+                        code: .portConflict,
+                        message: "Control Unix socket '\(unix)' is already assigned to '\(owner)'."
+                    )
+                }
+                unixOwners[unix] = inst.id
+            }
         }
     }
 
