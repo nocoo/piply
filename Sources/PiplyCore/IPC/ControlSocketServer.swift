@@ -4,15 +4,25 @@ import Foundation
 public final class ControlSocketServer: @unchecked Sendable {
     public typealias Handler = @Sendable (ControlRPCRequest) -> ControlRPCResponse
 
-    private struct RequestKey: Equatable {
+    fileprivate struct RequestKey: Equatable {
         let command: String
         let arguments: [String]
     }
 
-    private struct CacheEntry {
+    private struct CompletedEntry {
         let key: RequestKey
-        var response: ControlRPCResponse?
+        let response: ControlRPCResponse
+        let byteCount: Int
+        let completedAtNs: UInt64
     }
+
+    private static let mutatingCommands: Set<String> = [
+        "start", "stop", "restart", "add", "set", "rm", "switch", "cut-flows"
+    ]
+    private static let maxCompletedEntries = 128
+    private static let maxCompletedBytes = 256 * 1024
+    private static let maxSingleCachedEntryBytes = 64 * 1024
+    private static let maxCompletedAgeNs: UInt64 = 120 * 1_000_000_000
 
     private let socketURL: URL
     private let handler: Handler
@@ -23,13 +33,17 @@ public final class ControlSocketServer: @unchecked Sendable {
         qos: .userInitiated,
         attributes: .concurrent
     )
+    private let activeWorkers = DispatchGroup()
     private let concurrencyGate = DispatchSemaphore(value: 8)
     private let stateLock = NSLock()
     private var listenFd: Int32 = -1
     private var running = false
-    private var requestCache: [String: CacheEntry] = [:]
-    private var cacheOrder: [String] = []
-    private static let maxCacheEntries = 256
+    private var admissionFrozen = false
+    /// Non-evictable in-flight reservations prevent duplicate execution under cache rollover (P1-11).
+    private var inFlight: [String: RequestKey] = [:]
+    private var completedCache: [String: CompletedEntry] = [:]
+    private var completedOrder: [String] = []
+    private var completedBytes = 0
 
     public init(
         socketURL: URL,
@@ -44,6 +58,14 @@ public final class ControlSocketServer: @unchecked Sendable {
 
     deinit {
         stop()
+    }
+
+    public var retainedCacheBytes: Int {
+        stateLock.lock(); defer { stateLock.unlock() }; return completedBytes
+    }
+
+    public func setAdmissionFrozen(_ frozen: Bool) {
+        stateLock.lock(); admissionFrozen = frozen; stateLock.unlock()
     }
 
     public func start() throws {
@@ -85,6 +107,7 @@ public final class ControlSocketServer: @unchecked Sendable {
         stateLock.lock()
         listenFd = fd
         running = true
+        admissionFrozen = false
         stateLock.unlock()
 
         acceptQueue.async { [weak self] in
@@ -92,29 +115,36 @@ public final class ControlSocketServer: @unchecked Sendable {
         }
     }
 
-    public func stop() {
+    /// Stops accepting new clients and drains active worker handlers within deadline before shutdown (P1-08).
+    @discardableResult
+    public func beginShutdownAndDrain(timeoutSec: Double = 5.0) -> Bool {
         stateLock.lock()
         let fd = listenFd
         listenFd = -1
         let wasRunning = running
         running = false
+        admissionFrozen = true
         stateLock.unlock()
 
         if fd >= 0 {
             Darwin.shutdown(fd, SHUT_RDWR)
             Darwin.close(fd)
         }
+        let drained = activeWorkers.wait(timeout: .now() + max(0.1, timeoutSec)) == .success
         if wasRunning {
             _ = unlink(socketURL.path)
         }
+        return drained
+    }
+
+    public func stop() {
+        _ = beginShutdownAndDrain(timeoutSec: 2.0)
     }
 }
 
 private extension ControlSocketServer {
     func isRunning() -> Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return running
+        stateLock.lock(); defer { stateLock.unlock() }; return running
     }
 
     func acceptLoop(fd: Int32) {
@@ -124,13 +154,13 @@ private extension ControlSocketServer {
                 if errno == EINTR { continue }
                 break
             }
-            _ = fcntl(client, F_SETFD, FD_CLOEXEC)
-            var noSigPipe: Int32 = 1
-            _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+            configureAcceptedSocket(client)
             concurrencyGate.wait()
+            activeWorkers.enter()
             workerQueue.async { [weak self] in
                 defer {
                     Darwin.close(client)
+                    self?.activeWorkers.leave()
                     self?.concurrencyGate.signal()
                 }
                 self?.handleClient(fd: client)
@@ -138,38 +168,57 @@ private extension ControlSocketServer {
         }
     }
 
-    func handleClient(fd: Int32) {
-        guard let creds = inspector.unixPeerCredentials(fd: fd), creds.uid == getuid() else {
-            return
+    func configureAcceptedSocket(_ client: Int32) {
+        _ = fcntl(client, F_SETFD, FD_CLOEXEC)
+        let flags = fcntl(client, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(client, F_SETFL, flags | O_NONBLOCK)
         }
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+    }
+
+    func handleClient(fd: Int32) {
+        guard let creds = inspector.unixPeerCredentials(fd: fd), creds.uid == getuid() else { return }
         let deadline = Date().addingTimeInterval(15.0)
         guard let line = try? ControlSocketFraming.readFrame(fd: fd, deadline: deadline),
               let req = try? JSONDecoder().decode(ControlRPCRequest.self, from: line) else {
             return
         }
         let response = dispatch(request: req)
+        let frame: Data
         if let encoded = try? ControlSocketFraming.encodeFrame(response) {
-            try? SocketIO.writeAll(fd: fd, data: encoded, deadline: deadline)
+            frame = encoded
+        } else {
+            let wantsJSON = req.arguments.contains("--json")
+            let err = PiplyError(
+                code: .runtimeError,
+                message: "IPC response exceeded 512 KiB frame limit; narrow the query or use -n."
+            )
+            let formatted = CLIFormatter.errorResult(command: req.command, error: err, jsonOutput: wantsJSON)
+            let fallback = ControlRPCResponse(
+                requestId: req.requestId,
+                exitCode: formatted.exitCode,
+                stdout: formatted.stdout,
+                stderr: formatted.stderr,
+                status: .completed
+            )
+            guard let fallbackFrame = try? ControlSocketFraming.encodeFrame(fallback) else { return }
+            frame = fallbackFrame
         }
+        try? SocketIO.writeAll(fd: fd, data: frame, deadline: deadline)
     }
 
     func dispatch(request: ControlRPCRequest) -> ControlRPCResponse {
         if request.protocolVersion != ControlRPCRequest.currentProtocolVersion {
-            return ControlRPCResponse(
-                requestId: request.requestId,
-                exitCode: 2,
-                stdout: "",
-                stderr: "Unsupported control protocol version \(request.protocolVersion).",
-                status: .conflict
+            return makeConflictResponse(
+                request: request,
+                message: "Unsupported control protocol version \(request.protocolVersion)."
             )
         }
         if request.command == "ping" {
             return ControlRPCResponse(
-                requestId: request.requestId,
-                exitCode: 0,
-                stdout: "pong",
-                stderr: "",
-                status: .completed
+                requestId: request.requestId, exitCode: 0, stdout: "pong", stderr: "", status: .completed
             )
         }
         if request.command == "request.status" {
@@ -179,82 +228,194 @@ private extension ControlSocketServer {
     }
 
     func lookupRequestStatus(request: ControlRPCRequest) -> ControlRPCResponse {
-        guard let targetId = request.arguments.first, !targetId.isEmpty else {
-            return ControlRPCResponse(
-                requestId: request.requestId,
-                exitCode: 2,
-                stdout: "",
-                stderr: "request.status requires a requestId.",
-                status: .completed
+        let wantsJSON = request.arguments.contains("--json")
+        guard let targetId = request.arguments.first(where: { !$0.hasPrefix("-") }), !targetId.isEmpty else {
+            return makeErrorRPC(
+                request: request,
+                error: PiplyError(code: .invalidArgs, message: "request-status requires <request-id>."),
+                jsonOutput: wantsJSON
             )
         }
         stateLock.lock()
-        let entry = requestCache[targetId]
+        evictExpiredLocked(nowNs: DispatchTime.now().uptimeNanoseconds)
+        let pendingNow = inFlight[targetId] != nil
+        let completed = completedCache[targetId]?.response
         stateLock.unlock()
-        guard let entry else {
-            return ControlRPCResponse(
-                requestId: request.requestId,
-                exitCode: 1,
-                stdout: "{\"status\":\"not_found\"}",
-                stderr: "",
-                status: .completed
+
+        if pendingNow {
+            return formatStatusRPC(
+                request: request, targetId: targetId, status: "pending", exitCode: nil, json: wantsJSON
             )
         }
-        if let completed = entry.response {
-            return ControlRPCResponse(
-                requestId: request.requestId,
-                exitCode: 0,
-                stdout: "{\"status\":\"completed\",\"exitCode\":\(completed.exitCode)}",
-                stderr: "",
-                status: .completed
+        if let completed {
+            return formatStatusRPC(
+                request: request, targetId: targetId, status: "completed", exitCode: completed.exitCode, json: wantsJSON
             )
         }
+        return formatStatusRPC(
+            request: request, targetId: targetId, status: "not_found", exitCode: nil, json: wantsJSON
+        )
+    }
+
+    func formatStatusRPC(
+        request: ControlRPCRequest,
+        targetId: String,
+        status: String,
+        exitCode: Int32?,
+        json: Bool
+    ) -> ControlRPCResponse {
+        let code: Int32 = status == "not_found" ? 1 : 0
+        let rpcStatus: ControlRPCStatus = status == "pending" ? .pending : .completed
+        if json {
+            var data: [String: JSONValue] = ["requestId": .string(targetId), "status": .string(status)]
+            if let exitCode { data["exitCode"] = .int(Int64(exitCode)) }
+            let env = CLIEnvelope(ok: status != "not_found", command: "request-status", data: data)
+            return ControlRPCResponse(
+                requestId: request.requestId,
+                exitCode: code,
+                stdout: CLIFormatter.encodeJSON(env) + "\n",
+                stderr: "",
+                status: rpcStatus
+            )
+        }
+        let suffix = exitCode.map { " exitCode=\($0)" } ?? ""
         return ControlRPCResponse(
             requestId: request.requestId,
-            exitCode: 0,
-            stdout: "{\"status\":\"pending\"}",
+            exitCode: code,
+            stdout: "\(targetId): \(status)\(suffix)\n",
             stderr: "",
-            status: .pending
+            status: rpcStatus
         )
     }
 
     func executeIdempotent(request: ControlRPCRequest) -> ControlRPCResponse {
         let key = RequestKey(command: request.command, arguments: request.arguments)
+        let shouldCache = Self.shouldCacheResponse(request)
         stateLock.lock()
-        if let existing = requestCache[request.requestId] {
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        evictExpiredLocked(nowNs: nowNs)
+        if admissionFrozen && Self.isMutatingRequest(request) {
             stateLock.unlock()
-            if existing.key != key {
-                return ControlRPCResponse(
-                    requestId: request.requestId,
-                    exitCode: 2,
-                    stdout: "",
-                    stderr: "[REQUEST_CONFLICT] Request ID '\(request.requestId)' used with different payload.",
-                    status: .conflict
+            return makeConflictResponse(request: request, message: "Piply owner is shutting down; writes frozen.")
+        }
+        if let activeKey = inFlight[request.requestId] {
+            stateLock.unlock()
+            if activeKey != key {
+                return makeConflictResponse(
+                    request: request,
+                    message: "Request ID '\(request.requestId)' used with different payload."
                 )
             }
-            if let done = existing.response {
-                return done
-            }
             return ControlRPCResponse(
-                requestId: request.requestId,
-                exitCode: 0,
-                stdout: "",
-                stderr: "",
-                status: .pending
+                requestId: request.requestId, exitCode: 1, stdout: "", stderr: "", status: .pending
             )
         }
-        requestCache[request.requestId] = CacheEntry(key: key, response: nil)
-        cacheOrder.append(request.requestId)
-        if cacheOrder.count > Self.maxCacheEntries, let oldest = cacheOrder.first {
-            cacheOrder.removeFirst()
-            requestCache.removeValue(forKey: oldest)
+        if let existing = completedCache[request.requestId] {
+            stateLock.unlock()
+            if existing.key != key {
+                return makeConflictResponse(
+                    request: request,
+                    message: "Request ID '\(request.requestId)' used with different payload."
+                )
+            }
+            return existing.response
         }
+        inFlight[request.requestId] = key
         stateLock.unlock()
 
         let result = handler(request)
+
         stateLock.lock()
-        requestCache[request.requestId]?.response = result
+        inFlight.removeValue(forKey: request.requestId)
+        if shouldCache {
+            storeCompletedLocked(requestId: request.requestId, key: key, response: result)
+        }
         stateLock.unlock()
         return result
+    }
+
+    func storeCompletedLocked(requestId: String, key: RequestKey, response: ControlRPCResponse) {
+        let rawBytes = response.stdout.utf8.count + response.stderr.utf8.count
+        let stored: ControlRPCResponse
+        if rawBytes > Self.maxSingleCachedEntryBytes {
+            stored = ControlRPCResponse(
+                protocolVersion: response.protocolVersion,
+                requestId: response.requestId,
+                exitCode: response.exitCode,
+                stdout: "",
+                stderr: "Cached output omitted (exceeded 64 KiB cap); re-run read.",
+                status: response.status
+            )
+        } else {
+            stored = response
+        }
+        let storedBytes = stored.stdout.utf8.count + stored.stderr.utf8.count + requestId.utf8.count
+        if let prev = completedCache.removeValue(forKey: requestId) {
+            completedBytes = max(0, completedBytes - prev.byteCount)
+            completedOrder.removeAll { $0 == requestId }
+        }
+        completedCache[requestId] = CompletedEntry(
+            key: key,
+            response: stored,
+            byteCount: storedBytes,
+            completedAtNs: DispatchTime.now().uptimeNanoseconds
+        )
+        completedOrder.append(requestId)
+        completedBytes += storedBytes
+        enforceCompletedLimitsLocked()
+    }
+
+    func evictExpiredLocked(nowNs: UInt64) {
+        while let oldest = completedOrder.first, let entry = completedCache[oldest] {
+            guard nowNs &- entry.completedAtNs > Self.maxCompletedAgeNs else { break }
+            completedOrder.removeFirst()
+            completedCache.removeValue(forKey: oldest)
+            completedBytes = max(0, completedBytes - entry.byteCount)
+        }
+    }
+
+    func enforceCompletedLimitsLocked() {
+        while completedOrder.count > Self.maxCompletedEntries || completedBytes > Self.maxCompletedBytes {
+            guard let oldest = completedOrder.first else { break }
+            completedOrder.removeFirst()
+            if let removed = completedCache.removeValue(forKey: oldest) {
+                completedBytes = max(0, completedBytes - removed.byteCount)
+            }
+        }
+    }
+
+    func makeConflictResponse(request: ControlRPCRequest, message: String) -> ControlRPCResponse {
+        let wantsJSON = request.arguments.contains("--json")
+        let err = PiplyError(code: .requestConflict, message: message)
+        let formatted = CLIFormatter.errorResult(command: request.command, error: err, jsonOutput: wantsJSON)
+        return ControlRPCResponse(
+            requestId: request.requestId,
+            exitCode: formatted.exitCode,
+            stdout: formatted.stdout,
+            stderr: formatted.stderr,
+            status: .conflict
+        )
+    }
+
+    func makeErrorRPC(request: ControlRPCRequest, error: PiplyError, jsonOutput: Bool) -> ControlRPCResponse {
+        let formatted = CLIFormatter.errorResult(command: request.command, error: error, jsonOutput: jsonOutput)
+        return ControlRPCResponse(
+            requestId: request.requestId,
+            exitCode: formatted.exitCode,
+            stdout: formatted.stdout,
+            stderr: formatted.stderr,
+            status: .completed
+        )
+    }
+
+    static func isMutatingRequest(_ request: ControlRPCRequest) -> Bool {
+        if mutatingCommands.contains(request.command) { return true }
+        if request.command == "plugin" && request.arguments.first == "trust" { return true }
+        if request.command == "config" && request.arguments.first == "set" { return true }
+        return false
+    }
+
+    static func shouldCacheResponse(_ request: ControlRPCRequest) -> Bool {
+        request.explicitRequestId == true || isMutatingRequest(request)
     }
 }

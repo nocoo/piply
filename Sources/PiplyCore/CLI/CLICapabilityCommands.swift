@@ -1,36 +1,23 @@
 import Foundation
 
-public struct PluginSummaryItem: Sendable, Codable {
-    public let id: String
-    public let name: String
-    public let source: PluginSourceKind
-    public let isTrusted: Bool
-    public let manifestSHA256: String
-}
-
-public struct DoctorReport: Sendable, Codable {
-    public let version: String
-    public let configRoot: String
-    public let socketPathValid: Bool
-    public let onlineOwnerReachable: Bool
-    public let pluginCount: Int
-    public let instanceCount: Int
-}
-
 enum CLICapabilityCommands {
     static func listExits(ctx: CLIContext, parsed: ParsedCLIArgs) throws -> CLIExecutionResult {
         let inst = try CLICommands.requireInstance(ctx: ctx, parsed: parsed, index: 1)
         let plugin = try ctx.registry.loadPlugin(id: inst.pluginId)
+        let pinned = try? ctx.supervisor.readPidState(instanceId: inst.id)
         let res = try ctx.capabilityEngine.invoke(
             plugin: plugin,
             instance: inst,
             operationId: "telemetry.status",
-            policy: .passiveOnly
+            policy: .passiveOnly,
+            pinnedState: pinned
         )
-        if parsed.jsonOutput {
-            return CLIFormatter.successJSON(command: "exits", data: res)
-        }
-        return CLIExecutionResult(exitCode: 0, stdout: "active=\(res.projected["activeExit"] ?? .null)\n")
+        return formatCapabilityResult(
+            command: "exits",
+            res: res,
+            parsed: parsed,
+            plainText: "active=\(res.projected["activeExit"] ?? .null)\n"
+        )
     }
 
     static func switchExit(ctx: CLIContext, parsed: ParsedCLIArgs) throws -> CLIExecutionResult {
@@ -40,42 +27,48 @@ enum CLICapabilityCommands {
         }
         let exitName = parsed.positionals[2]
         let plugin = try ctx.registry.loadPlugin(id: inst.pluginId)
-        if plugin.manifest.operation(id: "exits.select")?.mayPersistExternalConfig == true,
-           case .externalConfig = inst.configSource,
-           !parsed.hasFlag("--yes") {
-            throw PiplyError(
-                code: .invalidArgs,
-                message: "Switching exits on an externalConfig instance may persist to disk; re-run with --yes."
-            )
-        }
-        let ident = CLICommands.verifiedIdentity(ctx: ctx, instanceId: inst.id)
-        let res = try ctx.capabilityEngine.invoke(
+        let pinned = try? ctx.supervisor.readPidState(instanceId: inst.id)
+        let plan = try ctx.capabilityEngine.planExitSwitch(
             plugin: plugin,
             instance: inst,
-            operationId: "exits.select",
-            inputs: ["exitName": exitName],
-            policy: .explicitMutation,
-            expectedIdentity: ident
+            exitName: exitName,
+            pinnedState: pinned
         )
-        if parsed.jsonOutput {
-            return CLIFormatter.successJSON(command: "switch", data: res)
-        }
-        return CLIExecutionResult(exitCode: 0, stdout: "switch \(inst.id) -> \(exitName): \(res.outcome.rawValue)\n")
+        let ident = CLICommands.verifiedIdentity(ctx: ctx, instanceId: inst.id)
+        let res = try ctx.capabilityEngine.executeExitSwitch(
+            plan: plan,
+            plugin: plugin,
+            instance: inst,
+            confirmedExternalWrite: parsed.hasFlag("--yes"),
+            expectedIdentity: ident,
+            pinnedState: pinned
+        )
+        let suffix = res.outcome == .pendingRestart ? "pendingRestart (restart required)" : res.outcome.rawValue
+        return formatCapabilityResult(
+            command: "switch",
+            res: res,
+            parsed: parsed,
+            plainText: "switch \(inst.id) -> \(exitName): \(suffix)\n"
+        )
     }
 
     static func listFlows(ctx: CLIContext, parsed: ParsedCLIArgs) throws -> CLIExecutionResult {
         let inst = try CLICommands.requireInstance(ctx: ctx, parsed: parsed, index: 1)
         let plugin = try ctx.registry.loadPlugin(id: inst.pluginId)
+        let pinned = try? ctx.supervisor.readPidState(instanceId: inst.id)
         let res = try ctx.capabilityEngine.invoke(
             plugin: plugin,
             instance: inst,
             operationId: "flows.list",
-            policy: .passiveOnly
+            policy: .passiveOnly,
+            pinnedState: pinned
         )
-        if parsed.jsonOutput {
-            return CLIFormatter.successJSON(command: "flows", data: res)
-        }
-        return CLIExecutionResult(exitCode: 0, stdout: "flows outcome=\(res.outcome.rawValue)\n")
+        return formatCapabilityResult(
+            command: "flows",
+            res: res,
+            parsed: parsed,
+            plainText: "flows outcome=\(res.outcome.rawValue)\n"
+        )
     }
 
     static func cutFlows(ctx: CLIContext, parsed: ParsedCLIArgs) throws -> CLIExecutionResult {
@@ -84,41 +77,49 @@ enum CLICapabilityCommands {
               !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw PiplyError(code: .invalidArgs, message: "cut-flows requires non-empty --name <pattern>.")
         }
-        guard parsed.hasFlag("--yes") else {
-            throw PiplyError(
-                code: .invalidArgs,
-                message: "cut-flows closes exact host and .name suffix matches; re-run with --yes."
-            )
-        }
         let plugin = try ctx.registry.loadPlugin(id: inst.pluginId)
-        let ident = CLICommands.verifiedIdentity(ctx: ctx, instanceId: inst.id)
-        let res = try ctx.capabilityEngine.invoke(
+        let pinned = try? ctx.supervisor.readPidState(instanceId: inst.id)
+        let plan = try ctx.capabilityEngine.planFlowCut(
             plugin: plugin,
             instance: inst,
-            operationId: "flows.cutByName",
-            inputs: ["name": name],
-            policy: .explicitMutation,
-            expectedIdentity: ident
+            pattern: name,
+            pinnedState: pinned
         )
-        if parsed.jsonOutput {
-            return CLIFormatter.successJSON(command: "cut-flows", data: res)
-        }
-        return CLIExecutionResult(exitCode: 0, stdout: "cut-flows \(name): \(res.outcome.rawValue)\n")
+        let ident = CLICommands.verifiedIdentity(ctx: ctx, instanceId: inst.id)
+        let res = try ctx.capabilityEngine.executeFlowCut(
+            plan: plan,
+            plugin: plugin,
+            instance: inst,
+            confirmedGroupCut: parsed.hasFlag("--yes"),
+            expectedIdentity: ident,
+            pinnedState: pinned
+        )
+        let closed = res.projected["closed"]?.int(at: []) ?? 0
+        return formatCapabilityResult(
+            command: "cut-flows",
+            res: res,
+            parsed: parsed,
+            plainText: "cut-flows \(name): \(res.outcome.rawValue) closed=\(closed)\n"
+        )
     }
 
     static func probeTargets(ctx: CLIContext, parsed: ParsedCLIArgs) throws -> CLIExecutionResult {
         let inst = try CLICommands.requireInstance(ctx: ctx, parsed: parsed, index: 1)
         let plugin = try ctx.registry.loadPlugin(id: inst.pluginId)
+        let pinned = try? ctx.supervisor.readPidState(instanceId: inst.id)
         let res = try ctx.capabilityEngine.invoke(
             plugin: plugin,
             instance: inst,
             operationId: "exits.probeTargets",
-            policy: .explicitActiveProbe
+            policy: .explicitActiveProbe,
+            pinnedState: pinned
         )
-        if parsed.jsonOutput {
-            return CLIFormatter.successJSON(command: "probe-targets", data: res)
-        }
-        return CLIExecutionResult(exitCode: 0, stdout: "probe-targets outcome=\(res.outcome.rawValue)\n")
+        return formatCapabilityResult(
+            command: "probe-targets",
+            res: res,
+            parsed: parsed,
+            plainText: "probe-targets outcome=\(res.outcome.rawValue)\n"
+        )
     }
 
     static func handlePlugin(ctx: CLIContext, parsed: ParsedCLIArgs) throws -> CLIExecutionResult {
@@ -145,15 +146,17 @@ enum CLICapabilityCommands {
     }
 
     static func runDoctor(ctx: CLIContext, parsed: ParsedCLIArgs) throws -> CLIExecutionResult {
-        let sockValid = (try? ControlSocketSecurity.validateSocketPath(ctx.paths.socketURL)) != nil
-        let online = sockValid && ControlSocketClient().ping(socketURL: ctx.paths.socketURL, timeoutSec: 0.3)
+        let envDiag = EnvironmentDiagnosticsSnapshot.inspect(paths: ctx.paths)
         let plugins = try ctx.registry.discoverAll()
         let instances = try ctx.instanceStore.list()
         let report = DoctorReport(
             version: PiplyVersion.current,
-            configRoot: ctx.paths.rootURL.path,
-            socketPathValid: sockValid,
-            onlineOwnerReachable: online,
+            configRoot: envDiag.configRoot,
+            rootDirectoryMode: envDiag.rootDirectoryMode,
+            rootDirectoryPrivate: envDiag.rootDirectoryPrivate,
+            socketPathValid: envDiag.socketPathValid,
+            socketExists: envDiag.socketExists,
+            onlineOwnerReachable: envDiag.onlineOwnerReachable,
             pluginCount: plugins.count,
             instanceCount: instances.count
         )
@@ -162,7 +165,8 @@ enum CLICapabilityCommands {
         }
         return CLIExecutionResult(
             exitCode: 0,
-            stdout: "piply \(report.version) root=\(report.configRoot) plugins=\(report.pluginCount)\n"
+            stdout: "piply \(report.version) root=\(report.configRoot) mode=\(report.rootDirectoryMode) "
+                + "plugins=\(report.pluginCount) online=\(report.onlineOwnerReachable)\n"
         )
     }
 
@@ -171,14 +175,17 @@ enum CLICapabilityCommands {
             throw PiplyError(code: .invalidArgs, message: "request-status requires <request-id>.")
         }
         let targetId = parsed.positionals[1]
-        let req = ControlRPCRequest(command: "request.status", arguments: [targetId])
+        var args = [targetId]
+        if parsed.jsonOutput { args.append("--json") }
+        let req = ControlRPCRequest(command: "request.status", arguments: args)
         do {
             let resp = try ControlSocketClient().send(
                 request: req,
                 socketURL: ctx.paths.socketURL,
                 timeoutSec: 2.0
             )
-            return CLIExecutionResult(exitCode: resp.exitCode, stdout: resp.stdout + "\n", stderr: resp.stderr)
+            let out = resp.stdout.hasSuffix("\n") ? resp.stdout : resp.stdout + "\n"
+            return CLIExecutionResult(exitCode: resp.exitCode, stdout: out, stderr: resp.stderr)
         } catch {
             throw PiplyError(code: .runtimeError, message: "Unable to query online owner: \(error)")
         }
@@ -186,6 +193,61 @@ enum CLICapabilityCommands {
 }
 
 private extension CLICapabilityCommands {
+    /// Centralized capability outcome mapper: never reports unsupported, rejected, or mismatched writes as ok/0 (P1-15).
+    static func formatCapabilityResult(
+        command: String,
+        res: CapabilityInvocationResult,
+        parsed: ParsedCLIArgs,
+        plainText: String
+    ) -> CLIExecutionResult {
+        if res.outcome == .unsupported {
+            return formatCapabilityError(
+                command: command,
+                code: .capabilityUnsupported,
+                message: "Operation '\(res.operationId)' is unsupported by the running endpoint.",
+                data: res,
+                jsonOutput: parsed.jsonOutput
+            )
+        }
+        if res.outcome == .rejected {
+            return formatCapabilityError(
+                command: command,
+                code: .runtimeError,
+                message: "Operation '\(res.operationId)' was rejected (HTTP \(res.statusCode ?? 0)).",
+                data: res,
+                jsonOutput: parsed.jsonOutput
+            )
+        }
+        if res.drifts.contains(where: { $0.kind == .reconcileMismatch }) {
+            return formatCapabilityError(
+                command: command,
+                code: .indeterminate,
+                message: "Operation '\(res.operationId)' applied but reconciliation readback did not match.",
+                data: res,
+                jsonOutput: parsed.jsonOutput
+            )
+        }
+        if parsed.jsonOutput {
+            return CLIFormatter.successJSON(command: command, data: res)
+        }
+        return CLIExecutionResult(exitCode: 0, stdout: plainText)
+    }
+
+    static func formatCapabilityError(
+        command: String,
+        code: PiplyErrorCode,
+        message: String,
+        data: CapabilityInvocationResult,
+        jsonOutput: Bool
+    ) -> CLIExecutionResult {
+        if jsonOutput {
+            let errPayload = CLIErrorPayload(code: code.rawValue, message: message)
+            let env = CLIEnvelope(ok: false, command: command, data: data, error: errPayload)
+            return CLIExecutionResult(exitCode: code.exitCode, stdout: CLIFormatter.encodeJSON(env) + "\n")
+        }
+        return CLIExecutionResult(exitCode: code.exitCode, stdout: "", stderr: "[\(code.rawValue)] \(message)\n")
+    }
+
     static func trustPlugin(ctx: CLIContext, parsed: ParsedCLIArgs) throws -> CLIExecutionResult {
         guard parsed.positionals.count > 2 else {
             throw PiplyError(code: .invalidArgs, message: "plugin trust requires <plugin-id>.")
@@ -215,13 +277,25 @@ private extension CLICapabilityCommands {
             guard let found = try ctx.instanceStore.get(id: instId) else {
                 throw PiplyError(code: .notFound, message: "Instance '\(instId)' not found.")
             }
+            guard found.pluginId == plugin.manifest.id else {
+                throw PiplyError(
+                    code: .invalidArgs,
+                    message: "Instance '\(instId)' belongs to plugin '\(found.pluginId)', not '\(plugin.manifest.id)'."
+                )
+            }
             inst = found
         } else if let first = try ctx.instanceStore.list().first(where: { $0.pluginId == plugin.manifest.id }) {
             inst = first
         } else {
             throw PiplyError(code: .notFound, message: "No instance configured for plugin '\(plugin.manifest.id)'.")
         }
-        let report = ctx.capabilityEngine.runPassiveDoctor(plugin: plugin, instance: inst, budgetSec: 9.0)
+        let pinned = try? ctx.supervisor.readPidState(instanceId: inst.id)
+        let report = ctx.capabilityEngine.runPassiveDoctor(
+            plugin: plugin,
+            instance: inst,
+            pinnedState: pinned,
+            budgetSec: 9.0
+        )
         if parsed.jsonOutput {
             return CLIFormatter.successJSON(command: "plugin doctor", data: report)
         }
@@ -315,13 +389,15 @@ private extension CLICapabilityCommands {
         guard parsed.positionals.count > 3 else {
             throw PiplyError(code: .invalidArgs, message: "config set requires <key> <value>.")
         }
-        var cfg = try ctx.configStore.load()
-        try applyConfigKey(cfg: &cfg, key: parsed.positionals[2], value: parsed.positionals[3])
-        try ctx.configStore.save(cfg)
+        let key = parsed.positionals[2]
+        let value = parsed.positionals[3]
+        let cfg = try ctx.configStore.modify { current in
+            try applyConfigKey(cfg: &current, key: key, value: value)
+        }
         if parsed.jsonOutput {
             return CLIFormatter.successJSON(command: "config set", data: cfg)
         }
-        return CLIExecutionResult(exitCode: 0, stdout: "Updated \(parsed.positionals[2]).\n")
+        return CLIExecutionResult(exitCode: 0, stdout: "Updated \(key).\n")
     }
 
     static func applyConfigKey(cfg: inout PiplyConfig, key: String, value: String) throws {
@@ -348,21 +424,20 @@ private extension CLICapabilityCommands {
     static func parseEnum<T: RawRepresentable>(_ type: T.Type, value: String, key: String) throws -> T
     where T.RawValue == String {
         guard let parsed = T(rawValue: value) else {
-            throw PiplyError(code: .invalidArgs, message: "Invalid \(key) '\(value)'.")
+            throw PiplyError(code: .invalidArgs, message: "Invalid value '\(value)' for \(key).")
         }
         return parsed
     }
 
     static func parseBool(_ value: String) throws -> Bool {
-        guard let flag = Bool(value) else {
-            throw PiplyError(code: .invalidArgs, message: "Invalid bool '\(value)'.")
-        }
-        return flag
+        if value == "true" { return true }
+        if value == "false" { return false }
+        throw PiplyError(code: .invalidArgs, message: "Expected true or false, got '\(value)'.")
     }
 
     static func parseInt(_ value: String) throws -> Int {
         guard let num = Int(value) else {
-            throw PiplyError(code: .invalidArgs, message: "Invalid int '\(value)'.")
+            throw PiplyError(code: .invalidArgs, message: "Expected integer, got '\(value)'.")
         }
         return num
     }

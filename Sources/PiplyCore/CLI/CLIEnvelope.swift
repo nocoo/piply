@@ -17,6 +17,7 @@ public struct CLIErrorPayload: Sendable, Codable, Equatable {
     public let message: String
 }
 
+/// Machine-readable 5-key envelope: always encodes `ok`, `command`, `generatedAt`, `data`, and `error` (null when absent).
 public struct CLIEnvelope<T: Encodable & Sendable>: Sendable, Encodable {
     public let ok: Bool
     public let command: String
@@ -24,12 +25,37 @@ public struct CLIEnvelope<T: Encodable & Sendable>: Sendable, Encodable {
     public let data: T?
     public let error: CLIErrorPayload?
 
+    private enum CodingKeys: String, CodingKey {
+        case ok
+        case command
+        case generatedAt
+        case data
+        case error
+    }
+
     public init(ok: Bool, command: String, data: T?, error: CLIErrorPayload? = nil) {
         self.ok = ok
         self.command = command
         self.generatedAt = ISO8601DateFormatter().string(from: Date())
         self.data = data
         self.error = error
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(ok, forKey: .ok)
+        try container.encode(command, forKey: .command)
+        try container.encode(generatedAt, forKey: .generatedAt)
+        if let data {
+            try container.encode(data, forKey: .data)
+        } else {
+            try container.encodeNil(forKey: .data)
+        }
+        if let error {
+            try container.encode(error, forKey: .error)
+        } else {
+            try container.encodeNil(forKey: .error)
+        }
     }
 }
 
@@ -44,6 +70,8 @@ public struct ParsedCLIArgs: Sendable, Equatable {
     public var positionals: [String] = []
     public var flags: [String: [String]] = [:]
     public var boolFlags: Set<String> = []
+    public var commandTokenIndex: Int?
+    public var routingTokenIndices: Set<Int> = []
 
     public func singleValue(_ name: String) -> String? {
         flags[name]?.last
@@ -56,6 +84,20 @@ public struct ParsedCLIArgs: Sendable, Equatable {
     public func hasFlag(_ name: String) -> Bool {
         boolFlags.contains(name)
     }
+
+    public func parsePositiveIntFlag(_ name: String, min: Int = 1, max: Int = 3600) throws -> Int? {
+        guard let raw = singleValue(name) else { return nil }
+        guard let val = Int(raw), val >= min, val <= max else {
+            throw PiplyError(code: .invalidArgs, message: "Flag '\(name)' requires an integer in \(min)...\(max).")
+        }
+        return val
+    }
+
+    public func rejectAmbiguousAllWithId(idIndex: Int = 1) throws {
+        if hasFlag("--all") && positionals.count > idIndex {
+            throw PiplyError(code: .invalidArgs, message: "Cannot combine an explicit instance ID with --all.")
+        }
+    }
 }
 
 public enum CLIArgParser {
@@ -63,7 +105,12 @@ public enum CLIArgParser {
         "--config-dir", "--request-id", "--timeout", "--id", "--plugin", "--config-mode",
         "--name", "--config-file", "--var", "--arg", "--socks", "--metrics", "--control",
         "--bind-policy", "--executable", "--connect-target", "--echo-target", "-n", "--lines",
-        "--instance"
+        "--instance", "--max-events"
+    ]
+
+    private static let allowedBoolFlags: Set<String> = [
+        "--json", "--quiet", "-q", "--version", "--help", "-h", "--skill",
+        "--all", "--raw", "--yes", "-f", "--follow", "--auto-start", "--headless-owner"
     ]
 
     public static func parse(_ args: [String]) throws -> ParsedCLIArgs {
@@ -75,10 +122,18 @@ public enum CLIArgParser {
                 guard idx + 1 < args.count else {
                     throw PiplyError(code: .invalidArgs, message: "Missing value for flag '\(token)'.")
                 }
+                let nextVal = args[idx + 1]
+                if valueTakingFlags.contains(nextVal) || allowedBoolFlags.contains(nextVal) {
+                    throw PiplyError(code: .invalidArgs, message: "Missing value for flag '\(token)'.")
+                }
+                if token == "--config-dir" || token == "--request-id" {
+                    out.routingTokenIndices.insert(idx)
+                    out.routingTokenIndices.insert(idx + 1)
+                }
                 idx += 1
-                storeFlagValue(token: token, value: args[idx], into: &out)
+                storeFlagValue(token: token, value: nextVal, into: &out)
             } else {
-                storeToken(token, into: &out)
+                try storeToken(token, at: idx, into: &out)
             }
             idx += 1
         }
@@ -95,7 +150,7 @@ public enum CLIArgParser {
         }
     }
 
-    private static func storeToken(_ token: String, into out: inout ParsedCLIArgs) {
+    private static func storeToken(_ token: String, at index: Int, into out: inout ParsedCLIArgs) throws {
         switch token {
         case "--json": out.jsonOutput = true
         case "--quiet", "-q": out.quiet = true
@@ -104,8 +159,14 @@ public enum CLIArgParser {
         case "--skill": out.showSkill = true
         default:
             if token.hasPrefix("-") {
+                guard allowedBoolFlags.contains(token) else {
+                    throw PiplyError(code: .invalidArgs, message: "Unknown flag '\(token)'.")
+                }
                 out.boolFlags.insert(token)
             } else {
+                if out.positionals.isEmpty {
+                    out.commandTokenIndex = index
+                }
                 out.positionals.append(token)
             }
         }
@@ -133,7 +194,7 @@ public enum CLIFormatter {
         encoder.outputFormatting = [.sortedKeys]
         guard let data = try? encoder.encode(value),
               let text = String(bytes: data, encoding: .utf8) else {
-            return "{\"ok\":false}"
+            return "{\"ok\":false,\"command\":\"cli\",\"generatedAt\":\"\",\"data\":null,\"error\":null}"
         }
         return text
     }

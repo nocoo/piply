@@ -14,17 +14,20 @@ public struct ControlRPCRequest: Sendable, Codable, Equatable {
     public let requestId: String
     public let command: String
     public let arguments: [String]
+    public let explicitRequestId: Bool?
 
     public init(
         protocolVersion: Int = currentProtocolVersion,
         requestId: String = UUID().uuidString.lowercased(),
         command: String,
-        arguments: [String]
+        arguments: [String],
+        explicitRequestId: Bool? = nil
     ) {
         self.protocolVersion = protocolVersion
         self.requestId = requestId
         self.command = command
         self.arguments = arguments
+        self.explicitRequestId = explicitRequestId
     }
 }
 
@@ -72,16 +75,23 @@ public enum ControlSocketFraming {
         return data
     }
 
+    /// Reads an NDJSON IPC frame with O(N) newline scanning and exact delimiter-offset cap enforcement.
     public static func readFrame(fd: Int32, deadline: Date) throws -> Data {
         var buffer = Data()
+        var scanOffset = 0
         while true {
-            if let newline = buffer.firstIndex(of: 0x0A) {
+            if scanOffset < buffer.count,
+               let newline = buffer[scanOffset...].firstIndex(of: 0x0A) {
+                guard newline <= maxPayloadBytes else {
+                    throw PiplyError(code: .runtimeError, message: "IPC frame exceeded 512 KiB cap.")
+                }
                 return Data(buffer[..<newline])
             }
-            if buffer.count >= maxPayloadBytes {
+            if buffer.count > maxPayloadBytes {
                 throw PiplyError(code: .runtimeError, message: "IPC frame exceeded 512 KiB cap.")
             }
-            let chunk = try SocketIO.readAvailable(fd: fd, maxBytes: 4096, deadline: deadline)
+            scanOffset = buffer.count
+            let chunk = try SocketIO.readAvailable(fd: fd, maxBytes: 8192, deadline: deadline)
             if chunk.isEmpty {
                 throw PiplyError(code: .runtimeError, message: "Unexpected EOF waiting for IPC frame.")
             }
@@ -119,9 +129,7 @@ public enum ControlSocketSecurity {
 
         let path = url.standardizedFileURL.path
         var info = stat()
-        guard lstat(path, &info) == 0 else {
-            return
-        }
+        guard lstat(path, &info) == 0 else { return }
         guard (info.st_mode & S_IFMT) == S_IFSOCK, info.st_uid == getuid() else {
             throw PiplyError(
                 code: .permissionDenied,
@@ -182,11 +190,19 @@ public struct ControlSocketClient: Sendable {
             throw ControlSocketSendFailure.indeterminate("IPC write interrupted after connect: \(error)")
         }
 
+        let response: ControlRPCResponse
         do {
             let line = try ControlSocketFraming.readFrame(fd: fd, deadline: deadline)
-            return try JSONDecoder().decode(ControlRPCResponse.self, from: line)
+            response = try JSONDecoder().decode(ControlRPCResponse.self, from: line)
         } catch {
             throw ControlSocketSendFailure.indeterminate("IPC response lost after request submission: \(error)")
         }
+        guard response.protocolVersion == ControlRPCRequest.currentProtocolVersion,
+              response.requestId == request.requestId else {
+            throw ControlSocketSendFailure.indeterminate(
+                "IPC response identity/protocol mismatch for request '\(request.requestId)'."
+            )
+        }
+        return response
     }
 }

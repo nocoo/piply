@@ -45,8 +45,14 @@ final class IPCAndCLITests: XCTestCase {
         let client = ControlSocketClient()
         XCTAssertTrue(client.ping(socketURL: paths.socketURL, timeoutSec: 1.5))
 
-        // First execution runs handler.
-        let req1 = ControlRPCRequest(protocolVersion: 1, requestId: "req-1", command: "ls", arguments: ["--json"])
+        // First execution runs handler (explicitRequestId opts read into idempotency cache, P2-06).
+        let req1 = ControlRPCRequest(
+            protocolVersion: 1,
+            requestId: "req-1",
+            command: "ls",
+            arguments: ["--json"],
+            explicitRequestId: true
+        )
         let res1 = try client.send(request: req1, socketURL: paths.socketURL, timeoutSec: 2.0)
         XCTAssertEqual(res1.exitCode, 0)
         XCTAssertEqual(res1.stdout, "run-1:ls")
@@ -97,7 +103,7 @@ final class IPCAndCLITests: XCTestCase {
         let skill = CLIRouter.execute(arguments: ["--skill"], environment: env)
         XCTAssertEqual(skill.exitCode, 0)
         XCTAssertTrue(skill.stdout.contains("piply"))
-        XCTAssertFalse(skill.stdout.lowercased().contains("flclash"))
+        XCTAssertTrue(skill.stdout.contains("SOCKS5"))
 
         let cfgSet = CLIRouter.execute(arguments: ["config", "set", "quitPolicy", "detach", "--json"], environment: env)
         XCTAssertEqual(cfgSet.exitCode, 0)

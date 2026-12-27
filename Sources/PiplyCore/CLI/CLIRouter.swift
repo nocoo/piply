@@ -23,7 +23,8 @@ public enum CLIRouter {
     public static func execute(
         arguments: [String],
         environment: [String: String] = ProcessInfo.processInfo.environment,
-        isOwnerServer: Bool = false
+        isOwnerServer: Bool = false,
+        ownerContext: CLIContext? = nil
     ) -> CLIExecutionResult {
         let parsed: ParsedCLIArgs
         do {
@@ -43,6 +44,10 @@ public enum CLIRouter {
         }
 
         do {
+            if let ownerContext {
+                try verifyOwnerConfigDirMatch(parsed: parsed, ownerPaths: ownerContext.paths)
+                return try dispatchCommand(ctx: ownerContext, command: cmd, parsed: parsed)
+            }
             let paths = try ConfigPaths.resolve(explicitRoot: parsed.configDir, env: environment)
             if !isOwnerServer, shouldTryOnlineSocket(command: cmd, parsed: parsed) {
                 if let remote = try tryForwardToOnlineOwner(
@@ -73,7 +78,7 @@ private extension CLIRouter {
 
     Commands:
       ls | inspect <id> [--raw] | start <id|--all> | stop <id|--all> | restart <id>
-      add | set <id> | rm <id> --yes | probe <id|--all> | logs <id> [-n 100]
+      add | set <id> | rm <id> --yes | probe <id|--all> | logs <id> [-n 100] [-f]
       exits <id> | switch <id> <exit> [--yes] | flows <id> | cut-flows <id> --name <pat> --yes
       probe-targets <id> | plugin list|show|validate|trust|doctor | config show|get|set|path
       doctor | request-status <id> | --version | --skill | --help
@@ -95,8 +100,24 @@ private extension CLIRouter {
         return nil
     }
 
+    static func verifyOwnerConfigDirMatch(parsed: ParsedCLIArgs, ownerPaths: ConfigPaths) throws {
+        guard let requestedDir = parsed.configDir else { return }
+        let reqCanonical = URL(fileURLWithPath: (requestedDir as NSString).expandingTildeInPath)
+            .standardizedFileURL.resolvingSymlinksInPath().path
+        let ownerCanonical = ownerPaths.rootURL.standardizedFileURL.resolvingSymlinksInPath().path
+        guard reqCanonical == ownerCanonical else {
+            throw PiplyError(
+                code: .requestConflict,
+                message: "Requested config root '\(reqCanonical)' does not match online owner root '\(ownerCanonical)'."
+            )
+        }
+    }
+
     static func shouldTryOnlineSocket(command: String, parsed: ParsedCLIArgs) -> Bool {
         if command == "request-status" || command == "doctor" {
+            return false
+        }
+        if command == "logs" && (parsed.hasFlag("-f") || parsed.hasFlag("--follow")) {
             return false
         }
         if command == "plugin" {
@@ -110,6 +131,7 @@ private extension CLIRouter {
         return true
     }
 
+    /// Strips the parsed command token and routing flags (--config-dir, --request-id) by exact index (P1-06/P2-14).
     static func tryForwardToOnlineOwner(
         paths: ConfigPaths,
         arguments: [String],
@@ -120,13 +142,28 @@ private extension CLIRouter {
             return nil
         }
         let reqId = parsed.requestId ?? UUID().uuidString.lowercased()
-        var forwardedArgs = arguments
-        if let cmdIdx = forwardedArgs.firstIndex(of: command) {
-            forwardedArgs.remove(at: cmdIdx)
+        var forwardedArgs: [String] = []
+        for (idx, token) in arguments.enumerated() {
+            if idx == parsed.commandTokenIndex || parsed.routingTokenIndices.contains(idx) {
+                continue
+            }
+            forwardedArgs.append(token)
         }
-        let req = ControlRPCRequest(requestId: reqId, command: command, arguments: forwardedArgs)
+        let req = ControlRPCRequest(
+            requestId: reqId,
+            command: command,
+            arguments: forwardedArgs,
+            explicitRequestId: parsed.requestId != nil
+        )
         do {
             let resp = try ControlSocketClient().send(request: req, socketURL: paths.socketURL, timeoutSec: 15.0)
+            if resp.status == .pending {
+                let err = PiplyError(
+                    code: .indeterminate,
+                    message: "Request '\(reqId)' is still pending on online owner; inspect with request-status."
+                )
+                return CLIFormatter.errorResult(command: command, error: err, jsonOutput: parsed.jsonOutput)
+            }
             return CLIExecutionResult(exitCode: resp.exitCode, stdout: resp.stdout, stderr: resp.stderr)
         } catch let failure as ControlSocketSendFailure {
             switch failure {
