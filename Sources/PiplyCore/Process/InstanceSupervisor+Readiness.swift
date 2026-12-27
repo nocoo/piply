@@ -88,6 +88,9 @@ extension InstanceSupervisor {
         let requireSOCKS = probe == "socks5Handshake"
         var sawInspectionFailure = false
         while Date() < deadline {
+            if isShuttingDown() {
+                throw PiplyError(code: .requestConflict, message: "Owner is shutting down during readiness wait.")
+            }
             try assertProcessStillAlive(instanceId: instance.id, identity: identity)
             guard let sockets = inspector.inspectListeningSockets(pid: identity.pid) else {
                 sawInspectionFailure = true
@@ -285,8 +288,15 @@ extension InstanceSupervisor {
     }
 
     /// Removes rendered config FIRST, then PID file, propagating non-missing errors so retry can clean both (R6-P2-01).
-    func removeMatchingPidAndRenderStrict(_ record: RuntimePidState) throws {
-        try OwnerWriteLease.run(writeLease) {
+    func removeMatchingPidAndRenderStrict(_ record: RuntimePidState, bypassLease: Bool = false) throws {
+        let activeLease = bypassLease ? nil : writeLease
+        try OwnerWriteLease.run(activeLease) {
+            if let current = try readPidState(instanceId: record.instanceId),
+               current.operationId != record.operationId
+               || current.launchId != record.launchId
+               || current.generation != record.generation {
+                return
+            }
             if let rendered = record.renderedConfigPath {
                 do {
                     try FileManager.default.removeItem(atPath: rendered)
@@ -303,14 +313,15 @@ extension InstanceSupervisor {
         }
     }
 
-    func restoreReservedStopIfStillStopping(reservedRecord: RuntimePidState, prevState: PidRecordState) {
+    func restoreReservedStopIfStillStopping(reservedRecord: RuntimePidState, prevState: PidRecordState) throws {
         guard prevState != .stopping else { return }
-        try? FileLock.withLock(at: paths.instanceLockURL(for: reservedRecord.instanceId)) {
+        try FileLock.withLock(at: paths.instanceLockURL(for: reservedRecord.instanceId)) {
             guard var current = try readPidState(instanceId: reservedRecord.instanceId),
                   current.state == .stopping,
                   current.operationId == reservedRecord.operationId,
                   current.launchId == reservedRecord.launchId,
                   current.generation == reservedRecord.generation else {
+                clearPendingStopRestoration(for: reservedRecord.instanceId)
                 return
             }
             current.state = prevState
@@ -318,6 +329,7 @@ extension InstanceSupervisor {
             if let ident = current.identity, prevState == .running {
                 restoreSupervisionWatcher(record: current, identity: ident)
             }
+            clearPendingStopRestoration(for: reservedRecord.instanceId)
         }
     }
 
@@ -415,6 +427,7 @@ extension InstanceSupervisor {
             cleanupIfMatches(record, bypassLease: bypassLease)
             return PreparedStopTarget(record: record, prevState: record.state, identity: dummy, alreadyGone: true)
         }
+        let effectiveState = reservedStop?.prevState ?? record.state
         switch inspector.observeProcess(pid: ident.pid) {
         case .unknown:
             record.state = .ambiguous
@@ -426,12 +439,10 @@ extension InstanceSupervisor {
         case .gone:
             cleanupIfMatches(record, bypassLease: bypassLease)
             return PreparedStopTarget(record: record, prevState: record.state, identity: ident, alreadyGone: true)
-        case let .alive(live) where !live.matchesStableIdentity(ident):
-            cleanupIfMatches(record, bypassLease: bypassLease)
-            return PreparedStopTarget(record: record, prevState: record.state, identity: ident, alreadyGone: true)
-        case .alive:
-            let prevState = reservedStop?.prevState ?? record.state
-            return PreparedStopTarget(record: record, prevState: prevState, identity: ident, alreadyGone: false)
+        case let .alive(live):
+            return resolveAliveStopTarget(
+                record: record, ident: ident, live: live, effectiveState: effectiveState, bypassLease: bypassLease
+            )
         }
     }
 

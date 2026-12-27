@@ -212,6 +212,24 @@ public final class FileLock: @unchecked Sendable {
         defer { lock.release() }
         return try body()
     }
+
+    public static func withLock<T>(at url: URL, timeoutSec: Double, body: () throws -> T) throws -> T {
+        let deadline = Date().addingTimeInterval(max(0.0, timeoutSec))
+        while true {
+            if let lock = try acquire(at: url, nonBlocking: true) {
+                defer { lock.release() }
+                return try body()
+            }
+            let remaining = deadline.timeIntervalSinceNow
+            if remaining <= 0 {
+                throw PiplyError(
+                    code: .requestConflict,
+                    message: "Timed out acquiring lock '\(url.lastPathComponent)'."
+                )
+            }
+            Thread.sleep(forTimeInterval: min(0.02, remaining))
+        }
+    }
 }
 
 /// Owner-scoped commit barrier synchronizing shutdown revocation with in-flight irreversible writes (R4-P1-03).

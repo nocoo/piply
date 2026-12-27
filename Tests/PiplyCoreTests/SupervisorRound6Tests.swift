@@ -136,7 +136,7 @@ final class SupervisorRound6Tests: XCTestCase {
         var stoppingRec = ambRec
         stoppingRec.state = .stopping
         try AtomicFileWriter.writePrivate(try JSONEncoder().encode(stoppingRec), to: paths.pidStateURL(for: "b1"))
-        sup2.restoreReservedStopIfStillStopping(reservedRecord: stoppingRec, prevState: .running)
+        try sup2.restoreReservedStopIfStillStopping(reservedRecord: stoppingRec, prevState: .running)
         XCTAssertEqual(try sup2.readPidState(instanceId: "b1")?.state, .running)
     }
 

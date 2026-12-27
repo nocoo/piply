@@ -115,6 +115,7 @@ extension InstanceSupervisor {
     }
 
     func checkReusableRunningRecord(instanceId: String) throws -> RuntimePidState? {
+        try reconcilePendingStopRestorationLocked(instanceId: instanceId)
         guard let existing = try readPidState(instanceId: instanceId) else { return nil }
         if existing.state == .ambiguous {
             throw PiplyError(
@@ -209,16 +210,9 @@ extension InstanceSupervisor {
         starting: RuntimePidState,
         request: GatedSpawnRequest
     ) throws -> (RuntimePidState, ProcessIdentity) {
-        let pending: PendingGatedProcess
-        do {
-            pending = try spawner.begin(request: request)
-        } catch {
-            cleanupIfMatches(starting)
-            throw error
-        }
+        let pending = try spawner.begin(request: request)
         guard let preIdentity = inspector.liveIdentity(pid: pending.pid) else {
             spawner.abort(pending: pending)
-            cleanupIfMatches(starting)
             throw PiplyError(code: .runtimeError, message: "Unable to read kernel identity for spawned child.")
         }
         var record = populateIdentity(starting, from: preIdentity, executable: request.executablePath)
@@ -415,7 +409,8 @@ extension InstanceSupervisor {
     }
 
     func reconcileLocked(instanceId: String) throws {
-        guard let record = try readPidState(instanceId: instanceId) else { return }
+        try reconcilePendingStopRestorationLocked(instanceId: instanceId)
+        guard var record = try readPidState(instanceId: instanceId) else { return }
         if record.state == .ambiguous {
             if let ident = record.identity {
                 watchAdoptedIfAppOwner(instanceId: instanceId, generation: record.generation, identity: ident)
@@ -432,6 +427,10 @@ extension InstanceSupervisor {
         }
         switch inspector.observeProcess(pid: ident.pid) {
         case let .alive(live) where live.matchesStableIdentity(ident):
+            if record.state == .stopping {
+                record.state = .running
+                try writePidState(record)
+            }
             watchAdoptedIfAppOwner(instanceId: instanceId, generation: record.generation, identity: ident)
         case .unknown:
             var quarantined = record
@@ -444,9 +443,9 @@ extension InstanceSupervisor {
     }
 
     private func reconcileInProgressRecord(instanceId: String, record: RuntimePidState) throws {
-        // Confirmed pre-spawn starting record (pid == nil) never forked a child; remove cleanly (R5-P1-01).
+        // Confirmed pre-spawn starting record (pid == nil) never forked a child; remove strictly (R7-P2-01).
         if record.state == .starting && record.pid == nil {
-            cleanupIfMatches(record)
+            try removeMatchingPidAndRenderStrict(record)
             return
         }
         if let pid = record.pid, inspector.observeProcess(pid: pid) == .gone {

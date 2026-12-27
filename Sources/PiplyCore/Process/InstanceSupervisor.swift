@@ -62,6 +62,7 @@ public final class InstanceSupervisor: @unchecked Sendable {
     var retryTimers: [String: DispatchWorkItem] = [:]
     var retryEpochs: [String: UInt64] = [:]
     var backoffInstances: Set<String> = []
+    var pendingStopRestorations: [String: (record: RuntimePidState, prevState: PidRecordState)] = [:]
     var shuttingDown = false
     var beforeSpawnHook: (@Sendable () -> Void)?
     var beforeStartCommitHook: (@Sendable () -> Void)?
@@ -232,7 +233,15 @@ public final class InstanceSupervisor: @unchecked Sendable {
                         )
                     }
                 } catch {
-                    restoreReservedStopIfStillStopping(reservedRecord: reservedRecord, prevState: prevState)
+                    do {
+                        try restoreReservedStopIfStillStopping(reservedRecord: reservedRecord, prevState: prevState)
+                    } catch let restoreErr {
+                        recordPendingStopRestoration(record: reservedRecord, prevState: prevState)
+                        throw PiplyError(
+                            code: .runtimeError,
+                            message: "Stop failed (\(error)) and restore failed (\(restoreErr))."
+                        )
+                    }
                     throw error
                 }
             }
@@ -306,6 +315,7 @@ public final class InstanceSupervisor: @unchecked Sendable {
     @discardableResult
     public func shutdownAll(
         policy: QuitPolicy,
+        detachSweepTimeoutSec: Double = 1.5,
         gracefulControlQuit: ((InstanceDefinition, RuntimePidState) -> Bool)? = nil
     ) -> [String] {
         beginShutdown()
@@ -338,28 +348,37 @@ public final class InstanceSupervisor: @unchecked Sendable {
             return residuals
         }
         if policy == .detach {
+            let sweepDeadline = Date().addingTimeInterval(max(0.05, detachSweepTimeoutSec))
             for inst in instances {
-                cleanupUncommittedLaunchOnDetach(instance: inst, residuals: &residuals)
+                cleanupUncommittedLaunchOnDetach(instance: inst, deadline: sweepDeadline, residuals: &residuals)
                 enforceDetachLogCeiling(instance: inst)
             }
         }
         return residuals
     }
+}
 
-    private func cleanupUncommittedLaunchOnDetach(instance: InstanceDefinition, residuals: inout [String]) {
+extension InstanceSupervisor {
+    func cleanupUncommittedLaunchOnDetach(
+        instance: InstanceDefinition,
+        deadline: Date,
+        residuals: inout [String]
+    ) {
         do {
-            try FileLock.withLock(at: paths.instanceLockURL(for: instance.id)) {
+            let remaining = max(0.0, deadline.timeIntervalSinceNow)
+            try FileLock.withLock(at: paths.instanceLockURL(for: instance.id), timeoutSec: remaining) {
                 guard let rec = try readPidState(instanceId: instance.id),
                       rec.state == .starting || rec.state == .pendingExec else {
                     return
                 }
                 if rec.pid == nil {
-                    cleanupIfMatches(rec, bypassLease: true)
+                    try removeMatchingPidAndRenderStrict(rec, bypassLease: true)
                     return
                 }
+                let stopWait = max(1, Int(ceil(max(0.1, deadline.timeIntervalSinceNow))))
                 _ = try stopLocked(
                     instanceId: instance.id,
-                    timeoutSec: 3,
+                    timeoutSec: min(3, stopWait),
                     bypassLease: true,
                     gracefulControlQuit: nil
                 )
@@ -367,5 +386,61 @@ public final class InstanceSupervisor: @unchecked Sendable {
         } catch {
             residuals.append("\(instance.id): \(error)")
         }
+    }
+
+    func recordPendingStopRestoration(record: RuntimePidState, prevState: PidRecordState) {
+        stateLock.lock()
+        pendingStopRestorations[record.instanceId] = (record, prevState)
+        stateLock.unlock()
+    }
+
+    func pendingStopRestoration(for instanceId: String) -> (record: RuntimePidState, prevState: PidRecordState)? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return pendingStopRestorations[instanceId]
+    }
+
+    func clearPendingStopRestoration(for instanceId: String) {
+        stateLock.lock()
+        pendingStopRestorations.removeValue(forKey: instanceId)
+        stateLock.unlock()
+    }
+
+    func reconcilePendingStopRestorationLocked(instanceId: String) throws {
+        guard let pending = pendingStopRestoration(for: instanceId) else { return }
+        guard var current = try readPidState(instanceId: instanceId),
+              current.state == .stopping,
+              current.operationId == pending.record.operationId,
+              current.launchId == pending.record.launchId,
+              current.generation == pending.record.generation else {
+            clearPendingStopRestoration(for: instanceId)
+            return
+        }
+        current.state = pending.prevState
+        try writePidState(current)
+        if let ident = current.identity, pending.prevState == .running {
+            restoreSupervisionWatcher(record: current, identity: ident)
+        }
+        clearPendingStopRestoration(for: instanceId)
+    }
+
+    func resolveAliveStopTarget(
+        record: RuntimePidState,
+        ident: ProcessIdentity,
+        live: ProcessIdentity,
+        effectiveState: PidRecordState,
+        bypassLease: Bool
+    ) -> PreparedStopTarget {
+        if live.matchesStableIdentity(ident) {
+            return PreparedStopTarget(record: record, prevState: effectiveState, identity: ident, alreadyGone: false)
+        }
+        if (effectiveState == .pendingExec || effectiveState == .starting)
+            && live.pid == ident.pid
+            && live.startTimeEpochUs == ident.startTimeEpochUs
+            && live.uid == ident.uid {
+            return PreparedStopTarget(record: record, prevState: effectiveState, identity: live, alreadyGone: false)
+        }
+        cleanupIfMatches(record, bypassLease: bypassLease)
+        return PreparedStopTarget(record: record, prevState: record.state, identity: ident, alreadyGone: true)
     }
 }
