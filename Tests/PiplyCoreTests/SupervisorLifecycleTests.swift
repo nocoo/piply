@@ -251,8 +251,8 @@ final class SupervisorLifecycleTests: XCTestCase {
         XCTAssertEqual(pendingSnap.observedState, .starting)
         XCTAssertEqual(pendingSnap.recordState, .pendingExec)
 
-        // Stale starting placeholder (>5s old) gets quarantined to ambiguous on startup reconciliation.
-        let stale = makePlaceholder(instanceId: "badperm", state: .starting, ageSec: 30, paths: paths)
+        // Stale pendingExec placeholder (>5s old) gets quarantined to ambiguous on startup reconciliation.
+        let stale = makePlaceholder(instanceId: "badperm", state: .pendingExec, ageSec: 30, paths: paths)
         try AtomicFileWriter.writePrivate(JSONEncoder().encode(stale), to: paths.pidStateURL(for: "badperm"))
         try sup.reconcileOnStartup()
         XCTAssertEqual(sup.snapshot(instance: inst).observedState, .ambiguous)

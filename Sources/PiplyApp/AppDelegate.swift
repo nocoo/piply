@@ -204,7 +204,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             for item in residuals {
                 NSLog("Piply shutdown residual: %@", item)
             }
-            lock?.release()
+            // Only release owner.lock before exit when all active writers have drained (R5-P1-03).
+            if leaseDrained {
+                lock?.release()
+            }
             DispatchQueue.main.async {
                 NSApp.reply(toApplicationShouldTerminate: true)
             }
@@ -238,7 +241,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             policy: .explicitMutation,
             expectedIdentity: ident,
             pinnedState: state,
-            mutationContext: .gracefulQuitWhileStopping
+            mutationContext: .gracefulQuitWhileStopping,
+            bypassWriteLease: true
         )
         return res?.outcome == .applied
     }

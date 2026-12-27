@@ -6,23 +6,24 @@ extension InstanceSupervisor {
         record: RuntimePidState,
         prevState: PidRecordState,
         identity: ProcessIdentity,
-        error: PiplyError
+        error: PiplyError,
+        bypassLease: Bool = false
     ) {
         var updated = record
         if error.code == .ambiguousTarget {
             updated.state = .ambiguous
-            try? writePidState(updated)
+            try? writePidState(updated, bypassLease: bypassLease)
             restoreSupervisionWatcher(record: updated, identity: identity)
             return
         }
         updated.state = prevState
-        try? writePidState(updated)
-        if prevState == .running {
+        try? writePidState(updated, bypassLease: bypassLease)
+        if prevState == .running || inspector.observeProcess(pid: identity.pid) != .gone {
             restoreSupervisionWatcher(record: updated, identity: identity)
         }
     }
 
-    private func restoreSupervisionWatcher(record: RuntimePidState, identity: ProcessIdentity) {
+    func restoreSupervisionWatcher(record: RuntimePidState, identity: ProcessIdentity) {
         guard ownerTag == "app" else { return }
         if isDirectChild(identity.pid) {
             watchIfAppOwner(instanceId: record.instanceId, generation: record.generation, identity: identity)
@@ -35,7 +36,7 @@ extension InstanceSupervisor {
         identity: ProcessIdentity,
         record: RuntimePidState,
         matchExecutable: Bool
-    ) {
+    ) throws {
         if isDirectChild(identity.pid) {
             var status: Int32 = 0
             _ = waitpid(identity.pid, &status, WNOHANG)
@@ -47,7 +48,11 @@ extension InstanceSupervisor {
             return
         case .unknown:
             quarantineIfMatches(record)
-            return
+            restoreSupervisionWatcher(record: record, identity: identity)
+            throw PiplyError(
+                code: .ambiguousTarget,
+                message: "Unable to verify pid \(identity.pid) during rollback; quarantined and supervised."
+            )
         case .alive:
             break
         }
@@ -56,6 +61,8 @@ extension InstanceSupervisor {
             cleanupIfMatches(record)
         } catch {
             quarantineIfMatches(record)
+            restoreSupervisionWatcher(record: record, identity: identity)
+            throw error
         }
     }
 
@@ -251,7 +258,8 @@ extension InstanceSupervisor {
     func terminateVerified(
         identity: ProcessIdentity,
         timeoutSec: Double,
-        matchExecutable: Bool
+        matchExecutable: Bool,
+        bypassLease: Bool = false
     ) throws {
         switch inspector.observeProcess(pid: identity.pid) {
         case .gone:
@@ -265,7 +273,7 @@ extension InstanceSupervisor {
         case .alive:
             break
         }
-        let activeLease = isShuttingDown() ? nil : writeLease
+        let activeLease = bypassLease ? nil : writeLease
         try OwnerWriteLease.run(activeLease) {
             _ = kill(identity.pid, SIGTERM)
         }
@@ -395,24 +403,27 @@ extension InstanceSupervisor {
         )
     }
 
-    func cleanupIfMatches(_ record: RuntimePidState) {
-        if let current = try? readPidState(instanceId: record.instanceId),
-           current.operationId == record.operationId,
-           current.generation == record.generation {
-            try? FileManager.default.removeItem(at: paths.pidStateURL(for: record.instanceId))
-        }
-        if let rendered = record.renderedConfigPath {
-            try? FileManager.default.removeItem(atPath: rendered)
+    func cleanupIfMatches(_ record: RuntimePidState, bypassLease: Bool = false) {
+        let activeLease = bypassLease ? nil : writeLease
+        try? OwnerWriteLease.run(activeLease) {
+            if let current = try? readPidState(instanceId: record.instanceId),
+               current.operationId == record.operationId,
+               current.generation == record.generation {
+                try? FileManager.default.removeItem(at: paths.pidStateURL(for: record.instanceId))
+            }
+            if let rendered = record.renderedConfigPath {
+                try? FileManager.default.removeItem(atPath: rendered)
+            }
         }
     }
 
-    func quarantineIfMatches(_ record: RuntimePidState) {
+    func quarantineIfMatches(_ record: RuntimePidState, bypassLease: Bool = false) {
         if let current = try? readPidState(instanceId: record.instanceId),
            current.operationId == record.operationId,
            current.generation == record.generation {
             var quarantined = current
             quarantined.state = .ambiguous
-            try? writePidState(quarantined)
+            try? writePidState(quarantined, bypassLease: bypassLease)
         }
     }
 
@@ -425,8 +436,8 @@ extension InstanceSupervisor {
         return next
     }
 
-    func writePidState(_ state: RuntimePidState) throws {
-        let activeLease = isShuttingDown() ? nil : writeLease
+    func writePidState(_ state: RuntimePidState, bypassLease: Bool = false) throws {
+        let activeLease = bypassLease ? nil : writeLease
         try OwnerWriteLease.run(activeLease) {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
@@ -475,19 +486,10 @@ extension InstanceSupervisor {
         stateLock.lock(); defer { stateLock.unlock() }; return shuttingDown
     }
 
-    func recordDirectChild(_ pid: Int32) {
-        stateLock.lock(); directChildPids.insert(pid); stateLock.unlock()
-    }
-
-    func removeDirectChild(_ pid: Int32) {
-        stateLock.lock(); directChildPids.remove(pid); stateLock.unlock()
-    }
-
+    func recordDirectChild(_ pid: Int32) { stateLock.lock(); directChildPids.insert(pid); stateLock.unlock() }
+    func removeDirectChild(_ pid: Int32) { stateLock.lock(); directChildPids.remove(pid); stateLock.unlock() }
     func isDirectChild(_ pid: Int32) -> Bool {
         stateLock.lock(); defer { stateLock.unlock() }; return directChildPids.contains(pid)
     }
-
-    func notifyObserver() {
-        stateLock.lock(); let observer = runtimeObserver; stateLock.unlock(); observer?()
-    }
+    func notifyObserver() { stateLock.lock(); let observer = runtimeObserver; stateLock.unlock(); observer?() }
 }

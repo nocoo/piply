@@ -216,12 +216,34 @@ public final class InstanceSupervisor: @unchecked Sendable {
         expectedRowUid: String? = nil,
         gracefulControlQuit: ((RuntimePidState) -> Bool)? = nil
     ) throws {
-        invalidateRetry(instanceId: instanceId)
+        try writeLease?.requireActive()
+        let stoppedGeneration: Int?
         if let expectedRowUid {
-            try verifyAndReserveStopForRow(instanceId: instanceId, expectedRowUid: expectedRowUid)
-        }
-        let stoppedGeneration = try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
-            try stopLocked(instanceId: instanceId, timeoutSec: timeoutSec, gracefulControlQuit: gracefulControlQuit)
+            let reservation = try verifyAndReserveStopForRow(instanceId: instanceId, expectedRowUid: expectedRowUid)
+            switch reservation {
+            case let .alreadyIdle(gen):
+                stoppedGeneration = gen
+            case let .reserved(prevState, reservedRecord):
+                stoppedGeneration = try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
+                    try stopLocked(
+                        instanceId: instanceId,
+                        timeoutSec: timeoutSec,
+                        reservedStop: (reservedRecord, prevState),
+                        bypassLease: false,
+                        gracefulControlQuit: gracefulControlQuit
+                    )
+                }
+            }
+        } else {
+            invalidateRetry(instanceId: instanceId)
+            stoppedGeneration = try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
+                try stopLocked(
+                    instanceId: instanceId,
+                    timeoutSec: timeoutSec,
+                    bypassLease: false,
+                    gracefulControlQuit: gracefulControlQuit
+                )
+            }
         }
         try commitDesiredStopped(
             instanceId: instanceId,
@@ -298,7 +320,7 @@ public final class InstanceSupervisor: @unchecked Sendable {
                 do {
                     invalidateRetry(instanceId: inst.id)
                     let stoppedGen = try FileLock.withLock(at: paths.instanceLockURL(for: inst.id)) {
-                        try stopLocked(instanceId: inst.id, timeoutSec: 3) { state in
+                        try stopLocked(instanceId: inst.id, timeoutSec: 3, bypassLease: true) { state in
                             gracefulControlQuit?(inst, state) ?? false
                         }
                     }

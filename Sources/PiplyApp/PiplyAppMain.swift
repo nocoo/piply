@@ -68,6 +68,10 @@ struct PiplyAppMain {
                 supervisor: supervisor,
                 writeLease: writeLease
             )
+            // Keep owner.lock held until process exit if any active writer failed to drain (R5-P1-03).
+            if !writeLease.revokeAndDrain(timeoutSec: 0.05) {
+                _exit(1)
+            }
             return shutdownOK ? 0 : 1
         } catch {
             FileHandle.standardError.write(Data("\(error)\n".utf8))
@@ -124,7 +128,8 @@ struct PiplyAppMain {
                 policy: .explicitMutation,
                 expectedIdentity: ident,
                 pinnedState: state,
-                mutationContext: .gracefulQuitWhileStopping
+                mutationContext: .gracefulQuitWhileStopping,
+                bypassWriteLease: true
             )
             return res?.outcome == .applied
         }

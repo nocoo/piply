@@ -186,7 +186,7 @@ extension InstanceSupervisor {
             )
             return VerifiedPendingLaunch(record: record, identity: liveAfter, deadline: deadline)
         } catch {
-            rollbackPostExec(identity: preIdentity, record: record, matchExecutable: false)
+            try rollbackPostExec(identity: preIdentity, record: record, matchExecutable: false)
             throw error
         }
     }
@@ -215,7 +215,7 @@ extension InstanceSupervisor {
         } catch {
             spawner.abort(pending: pending)
             recordDirectChild(pending.pid)
-            rollbackPostExec(identity: preIdentity, record: record, matchExecutable: false)
+            try? rollbackPostExec(identity: preIdentity, record: record, matchExecutable: false)
             throw error
         }
         recordDirectChild(pending.pid)
@@ -268,6 +268,7 @@ extension InstanceSupervisor {
         return try instanceStore.withRegistryTransaction { file, persist in
             try FileLock.withLock(at: paths.instanceLockURL(for: id)) {
                 guard let currentRec = try readPidState(instanceId: id),
+                      currentRec.state == .pendingExec,
                       currentRec.operationId == record.operationId,
                       currentRec.launchId == record.launchId,
                       currentRec.generation == record.generation else {
@@ -340,57 +341,26 @@ extension InstanceSupervisor {
     func stopLocked(
         instanceId: String,
         timeoutSec: Int?,
+        reservedStop: (record: RuntimePidState, prevState: PidRecordState)? = nil,
+        bypassLease: Bool = false,
         gracefulControlQuit: ((RuntimePidState) -> Bool)?
     ) throws -> Int? {
-        guard var record = try readPidState(instanceId: instanceId) else { return nil }
-        guard let ident = record.identity else {
-            if record.state == .ambiguous {
-                throw PiplyError(
-                    code: .ambiguousTarget,
-                    message: "Instance '\(instanceId)' is quarantined as ambiguous without process identity."
-                )
-            }
-            cleanupIfMatches(record)
-            return record.generation
+        guard let target = try prepareStopTargetLocked(
+            instanceId: instanceId,
+            reservedStop: reservedStop,
+            bypassLease: bypassLease
+        ) else {
+            return nil
         }
-        switch inspector.observeProcess(pid: ident.pid) {
-        case .unknown:
-            record.state = .ambiguous
-            try writePidState(record)
-            throw PiplyError(
-                code: .ambiguousTarget,
-                message: "Unable to verify identity of pid \(ident.pid); quarantined as ambiguous."
-            )
-        case .gone:
-            cleanupIfMatches(record)
-            return record.generation
-        case let .alive(live) where !live.matchesStableIdentity(ident):
-            cleanupIfMatches(record)
-            return record.generation
-        case .alive:
-            break
-        }
-        let prevState = record.state
-        record.state = .stopping
-        try writePidState(record)
-        reaper.cancelWatch(instanceId: instanceId, generation: record.generation)
-
-        var rawWait = 3
-        if let timeoutSec { rawWait = timeoutSec }
-        let waitSec = max(1, rawWait)
-        do {
-            if let quitHook = gracefulControlQuit, quitHook(record),
-               try waitForConfirmedExit(identity: ident, timeoutSec: Double(waitSec), matchExecutable: true) {
-                cleanupIfMatches(record)
-                return record.generation
-            }
-            try terminateVerified(identity: ident, timeoutSec: Double(waitSec), matchExecutable: true)
-            cleanupIfMatches(record)
-            return record.generation
-        } catch let err as PiplyError {
-            handleStopFailure(record: record, prevState: prevState, identity: ident, error: err)
-            throw err
-        }
+        if target.alreadyGone { return target.record.generation }
+        return try executeStopTargetLocked(
+            record: target.record,
+            prevState: target.prevState,
+            ident: target.identity,
+            timeoutSec: timeoutSec,
+            bypassLease: bypassLease,
+            gracefulControlQuit: gracefulControlQuit
+        )
     }
 
     func commitDesiredStopped(
@@ -441,18 +411,8 @@ extension InstanceSupervisor {
             }
             return
         }
-        // Under owner.lock, any residual starting/pendingExec belongs to an interrupted previous owner (R2-P1-04).
         if record.state == .starting || record.state == .pendingExec {
-            if let pid = record.pid, inspector.observeProcess(pid: pid) == .gone {
-                cleanupIfMatches(record)
-            } else {
-                var quarantined = record
-                quarantined.state = .ambiguous
-                try writePidState(quarantined)
-                if let ident = record.identity {
-                    watchAdoptedIfAppOwner(instanceId: instanceId, generation: record.generation, identity: ident)
-                }
-            }
+            try reconcileInProgressRecord(instanceId: instanceId, record: record)
             return
         }
         guard let ident = record.identity else {
@@ -469,6 +429,24 @@ extension InstanceSupervisor {
             watchAdoptedIfAppOwner(instanceId: instanceId, generation: record.generation, identity: ident)
         case .gone, .alive:
             cleanupIfMatches(record)
+        }
+    }
+
+    private func reconcileInProgressRecord(instanceId: String, record: RuntimePidState) throws {
+        // Confirmed pre-spawn starting record (pid == nil) never forked a child; remove cleanly (R5-P1-01).
+        if record.state == .starting && record.pid == nil {
+            cleanupIfMatches(record)
+            return
+        }
+        if let pid = record.pid, inspector.observeProcess(pid: pid) == .gone {
+            cleanupIfMatches(record)
+            return
+        }
+        var quarantined = record
+        quarantined.state = .ambiguous
+        try writePidState(quarantined)
+        if let ident = record.identity {
+            watchAdoptedIfAppOwner(instanceId: instanceId, generation: record.generation, identity: ident)
         }
     }
 

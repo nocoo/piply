@@ -254,6 +254,11 @@ extension InstanceSupervisor {
         }
     }
 
+    enum StopReservation {
+        case alreadyIdle(generation: Int?)
+        case reserved(previousState: PidRecordState, record: RuntimePidState)
+    }
+
     func unwindPreSpawnReservation(
         instanceId: String,
         starting: RuntimePidState,
@@ -261,7 +266,7 @@ extension InstanceSupervisor {
     ) throws {
         do {
             try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
-                guard let current = try? readPidState(instanceId: instanceId),
+                guard let current = try readPidState(instanceId: instanceId),
                       current.state == .starting,
                       current.pid == nil,
                       current.operationId == starting.operationId,
@@ -269,13 +274,27 @@ extension InstanceSupervisor {
                       current.generation == starting.generation else {
                     return
                 }
-                cleanupIfMatches(starting)
+                try removeMatchingPidAndRenderStrict(starting)
             }
         } catch let unwindErr {
             throw PiplyError(
                 code: .runtimeError,
                 message: "Start failed (\(originalError)) and pre-spawn cleanup failed (\(unwindErr))."
             )
+        }
+    }
+
+    private func removeMatchingPidAndRenderStrict(_ record: RuntimePidState) throws {
+        try OwnerWriteLease.run(writeLease) {
+            let pidURL = paths.pidStateURL(for: record.instanceId)
+            do {
+                try FileManager.default.removeItem(at: pidURL)
+            } catch let err as NSError where err.domain == NSCocoaErrorDomain && err.code == NSFileNoSuchFileError {
+                // Already removed.
+            }
+            if let rendered = record.renderedConfigPath {
+                try? FileManager.default.removeItem(atPath: rendered)
+            }
         }
     }
 
@@ -286,7 +305,7 @@ extension InstanceSupervisor {
     ) throws {
         do {
             try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
-                rollbackPostExec(identity: livePending.identity, record: livePending.record, matchExecutable: false)
+                try rollbackPostExec(identity: livePending.identity, record: livePending.record, matchExecutable: false)
             }
         } catch let unwindErr {
             watchIfAppOwner(
@@ -302,7 +321,7 @@ extension InstanceSupervisor {
         }
     }
 
-    func verifyAndReserveStopForRow(instanceId: String, expectedRowUid: String) throws {
+    func verifyAndReserveStopForRow(instanceId: String, expectedRowUid: String) throws -> StopReservation {
         try instanceStore.withRegistryTransaction { file, _ in
             guard let row = file.instances.first(where: { $0.id == instanceId }),
                   row.rowUid == expectedRowUid else {
@@ -311,19 +330,127 @@ extension InstanceSupervisor {
                     message: "Instance '\(instanceId)' was removed or replaced before stop."
                 )
             }
-            try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
-                guard var record = try readPidState(instanceId: instanceId) else { return }
-                if record.state == .ambiguous && record.identity == nil {
-                    throw PiplyError(
-                        code: .ambiguousTarget,
-                        message: "Instance '\(instanceId)' is quarantined as ambiguous without process identity."
-                    )
+            // Invalidate retry ONLY after rowUid matches so stale stops never disturb replacements (R5-P1-02).
+            invalidateRetry(instanceId: instanceId)
+            return try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
+                guard var record = try readPidState(instanceId: instanceId) else {
+                    return .alreadyIdle(generation: nil)
                 }
+                if record.identity == nil {
+                    if record.state == .ambiguous {
+                        throw PiplyError(
+                            code: .ambiguousTarget,
+                            message: "Instance '\(instanceId)' is quarantined as ambiguous without process identity."
+                        )
+                    }
+                    cleanupIfMatches(record)
+                    return .alreadyIdle(generation: record.generation)
+                }
+                let prevState = record.state
                 if record.state == .running || record.state == .starting || record.state == .pendingExec {
                     record.state = .stopping
                     try writePidState(record)
                 }
+                return .reserved(previousState: prevState, record: record)
             }
+        }
+    }
+
+    struct PreparedStopTarget {
+        let record: RuntimePidState
+        let prevState: PidRecordState
+        let identity: ProcessIdentity
+        let alreadyGone: Bool
+    }
+
+    func prepareStopTargetLocked(
+        instanceId: String,
+        reservedStop: (record: RuntimePidState, prevState: PidRecordState)?,
+        bypassLease: Bool
+    ) throws -> PreparedStopTarget? {
+        guard var record = try readPidState(instanceId: instanceId) else {
+            if reservedStop != nil {
+                throw PiplyError(code: .requestConflict, message: "Reserved stop target '\(instanceId)' disappeared.")
+            }
+            return nil
+        }
+        if let reserved = reservedStop {
+            guard record.operationId == reserved.record.operationId,
+                  record.launchId == reserved.record.launchId,
+                  record.generation == reserved.record.generation else {
+                throw PiplyError(code: .requestConflict, message: "Instance '\(instanceId)' was replaced before stop.")
+            }
+        }
+        let dummy = ProcessIdentity(pid: 0, pgid: 0, sid: 0, uid: 0, startTimeEpochUs: 0, executablePath: "")
+        guard let ident = record.identity else {
+            if record.state == .ambiguous {
+                throw PiplyError(
+                    code: .ambiguousTarget,
+                    message: "Instance '\(instanceId)' is quarantined as ambiguous without process identity."
+                )
+            }
+            cleanupIfMatches(record, bypassLease: bypassLease)
+            return PreparedStopTarget(record: record, prevState: record.state, identity: dummy, alreadyGone: true)
+        }
+        switch inspector.observeProcess(pid: ident.pid) {
+        case .unknown:
+            record.state = .ambiguous
+            try writePidState(record, bypassLease: bypassLease)
+            throw PiplyError(
+                code: .ambiguousTarget,
+                message: "Unable to verify identity of pid \(ident.pid); quarantined as ambiguous."
+            )
+        case .gone:
+            cleanupIfMatches(record, bypassLease: bypassLease)
+            return PreparedStopTarget(record: record, prevState: record.state, identity: ident, alreadyGone: true)
+        case let .alive(live) where !live.matchesStableIdentity(ident):
+            cleanupIfMatches(record, bypassLease: bypassLease)
+            return PreparedStopTarget(record: record, prevState: record.state, identity: ident, alreadyGone: true)
+        case .alive:
+            let prevState = reservedStop?.prevState ?? record.state
+            return PreparedStopTarget(record: record, prevState: prevState, identity: ident, alreadyGone: false)
+        }
+    }
+
+    // swiftlint:disable:next function_parameter_count
+    func executeStopTargetLocked(
+        record initialRecord: RuntimePidState,
+        prevState: PidRecordState,
+        ident: ProcessIdentity,
+        timeoutSec: Int?,
+        bypassLease: Bool,
+        gracefulControlQuit: ((RuntimePidState) -> Bool)?
+    ) throws -> Int {
+        var record = initialRecord
+        if record.state != .stopping {
+            record.state = .stopping
+            try writePidState(record, bypassLease: bypassLease)
+        }
+        reaper.cancelWatch(instanceId: record.instanceId, generation: record.generation)
+        let waitSec = max(1, timeoutSec ?? 3)
+        do {
+            if let quitHook = gracefulControlQuit, quitHook(record),
+               try waitForConfirmedExit(identity: ident, timeoutSec: Double(waitSec), matchExecutable: true) {
+                cleanupIfMatches(record, bypassLease: bypassLease)
+                return record.generation
+            }
+            try terminateVerified(
+                identity: ident,
+                timeoutSec: Double(waitSec),
+                matchExecutable: true,
+                bypassLease: bypassLease
+            )
+            cleanupIfMatches(record, bypassLease: bypassLease)
+            return record.generation
+        } catch let err as PiplyError {
+            handleStopFailure(
+                record: record,
+                prevState: prevState,
+                identity: ident,
+                error: err,
+                bypassLease: bypassLease
+            )
+            throw err
         }
     }
 }

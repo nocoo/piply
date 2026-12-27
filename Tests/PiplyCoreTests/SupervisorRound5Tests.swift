@@ -1,0 +1,133 @@
+import Darwin
+import Foundation
+@testable import PiplyCore
+import XCTest
+
+final class SupervisorRound5Tests: XCTestCase {
+    private var tempRoot: URL?
+
+    private var root: URL {
+        tempRoot ?? URL(fileURLWithPath: "/tmp")
+    }
+
+    override func setUpWithError() throws {
+        let dir = URL(fileURLWithPath: "/tmp/piply-r5tx-\(UUID().uuidString.prefix(8))")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        chmod(dir.path, 0o700)
+        tempRoot = dir
+    }
+
+    override func tearDownWithError() throws {
+        if let tempRoot {
+            let pidDir = tempRoot.appendingPathComponent("runtime")
+            if let items = try? FileManager.default.contentsOfDirectory(at: pidDir, includingPropertiesForKeys: nil) {
+                for item in items { chmod(item.path, 0o600) }
+            }
+            try? FileManager.default.removeItem(at: tempRoot)
+        }
+    }
+
+    func testUnreadablePidInPreSpawnHookPropagatesRecoveryAndReconcilesCleanly() throws {
+        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
+        try paths.ensureDirectories()
+        let port = try FakeSOCKS5Fixture.allocateFreePort()
+        let srv = root.appendingPathComponent("r5pid.py")
+        try FakeSOCKS5Fixture.writeScript(at: srv, port: port)
+        try InstanceStore(paths: paths).create(makeInstance(id: "p1", port: port, executable: srv.path))
+
+        let sup = InstanceSupervisor(paths: paths, ownerTag: "app")
+        let pidURL = paths.pidStateURL(for: "p1")
+        sup.beforeSpawnHook = { chmod(pidURL.path, 0o000) }
+        XCTAssertThrowsError(try sup.start(instanceId: "p1"))
+        chmod(pidURL.path, 0o600)
+        sup.beforeSpawnHook = nil
+
+        // Reconciling a confirmed pre-spawn starting record (pid == nil) removes it instead of quarantining (R5-P1-01).
+        try sup.reconcileOnStartup()
+        XCTAssertNil(try sup.readPidState(instanceId: "p1"))
+        let started = try sup.start(instanceId: "p1")
+        XCTAssertEqual(started.state, .running)
+        try sup.stop(instanceId: "p1")
+    }
+
+    func testCompoundStopReservationDoesNotDisturbReplacementOrOverwriteStoppingCommit() throws {
+        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
+        try paths.ensureDirectories()
+        let port = try FakeSOCKS5Fixture.allocateFreePort()
+        let srv = root.appendingPathComponent("r5rep.py")
+        try FakeSOCKS5Fixture.writeScript(at: srv, port: port)
+        let store = InstanceStore(paths: paths)
+        try store.create(makeInstance(id: "c1", port: port, executable: srv.path))
+        let oldUid = try XCTUnwrap(try store.ensureRowIdentity(id: "c1").rowUid)
+
+        let sup = InstanceSupervisor(paths: paths, ownerTag: "app")
+        // Reserve stop on idle row -> returns alreadyIdle without touching replacement started later (R5-P1-02).
+        let res = try sup.verifyAndReserveStopForRow(instanceId: "c1", expectedRowUid: oldUid)
+        guard case .alreadyIdle = res else { return XCTFail("Expected alreadyIdle") }
+
+        _ = try store.remove(id: "c1")
+        try store.create(makeInstance(id: "c1", port: port, executable: srv.path))
+        let repl = try sup.start(instanceId: "c1")
+        defer { try? sup.stop(instanceId: "c1") }
+        let epochBefore = sup.currentRetryEpoch("c1")
+        // Stale UID must fail closed WITHOUT advancing replacement retry epoch or stopping replacement.
+        XCTAssertThrowsError(try sup.stop(instanceId: "c1", expectedRowUid: oldUid)) {
+            XCTAssertEqual(($0 as? PiplyError)?.code, .requestConflict)
+        }
+        XCTAssertEqual(sup.currentRetryEpoch("c1"), epochBefore)
+        XCTAssertEqual(try sup.readPidState(instanceId: "c1")?.pid, repl.pid)
+        try sup.stop(instanceId: "c1")
+
+        // Compound stop reservation during beforeStartCommitHook prevents Start from overwriting stopping (R5-P2-01).
+        let liveUid = try XCTUnwrap(try store.ensureRowIdentity(id: "c1").rowUid)
+        sup.beforeStartCommitHook = {
+            _ = try? sup.verifyAndReserveStopForRow(instanceId: "c1", expectedRowUid: liveUid)
+        }
+        XCTAssertThrowsError(try sup.start(instanceId: "c1")) {
+            XCTAssertEqual(($0 as? PiplyError)?.code, .requestConflict)
+        }
+        sup.beforeStartCommitHook = nil
+        XCTAssertNil(try sup.readPidState(instanceId: "c1"))
+    }
+
+    func testLateOrdinaryStopAfterDetachAndRevokeDoesNotSignalOrDeletePid() throws {
+        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
+        try paths.ensureDirectories()
+        let port = try FakeSOCKS5Fixture.allocateFreePort()
+        let srv = root.appendingPathComponent("r5det.py")
+        try FakeSOCKS5Fixture.writeScript(at: srv, port: port)
+        let lease = OwnerWriteLease()
+        try InstanceStore(paths: paths, writeLease: lease).create(
+            makeInstance(id: "d1", port: port, executable: srv.path)
+        )
+
+        let sup = InstanceSupervisor(paths: paths, ownerTag: "app", writeLease: lease)
+        let started = try sup.start(instanceId: "d1")
+        let pid = try XCTUnwrap(started.pid)
+        defer {
+            let cleanupSup = InstanceSupervisor(paths: paths, ownerTag: "cli")
+            try? cleanupSup.stop(instanceId: "d1")
+        }
+
+        XCTAssertTrue(lease.revokeAndDrain(timeoutSec: 2.0))
+        XCTAssertTrue(sup.shutdownAll(policy: .detach).isEmpty)
+
+        // Ordinary late stop on revoked supervisor must fail closed WITHOUT signalling or deleting PID (R5-P1-03).
+        XCTAssertThrowsError(try sup.stop(instanceId: "d1")) {
+            XCTAssertEqual(($0 as? PiplyError)?.code, .requestConflict)
+        }
+        XCTAssertEqual(kill(pid, 0), 0, "Detached child must still be alive after rejected late stop.")
+        XCTAssertEqual(try sup.readPidState(instanceId: "d1")?.pid, pid)
+    }
+
+    private func makeInstance(id: String, port: Int, executable: String) -> InstanceDefinition {
+        InstanceDefinition(
+            id: id,
+            name: id.uppercased(),
+            pluginId: "ssh-socks",
+            configSource: .none(arguments: ["ssh_target": "host.local"]),
+            socksEndpoint: HostPort(host: "127.0.0.1", port: port),
+            executableOverride: executable
+        )
+    }
+}

@@ -60,6 +60,7 @@ public struct CapabilityEngine: Sendable {
         includeSafeSchema: Bool = false,
         timeoutOverrideMs: Int? = nil,
         mutationContext: LifecycleMutationContext = .runningMutation,
+        bypassWriteLease: Bool = false,
         preWriteValidator: (@Sendable () throws -> Void)? = nil
     ) throws -> CapabilityInvocationResult {
         let op = try resolveAuthorizedOperation(plugin: plugin, operationId: operationId, policy: policy)
@@ -91,7 +92,10 @@ public struct CapabilityEngine: Sendable {
         )
         let request = try buildRequest(op: op, inputs: inputs, timeoutOverrideMs: timeoutOverrideMs)
         let startNs = DispatchTime.now().uptimeNanoseconds
-        let response = try transport.send(request: request, endpoint: endpoint, preWriteVerifier: verifier)
+        let activeLease = (op.effectClass == .mutation && !bypassWriteLease) ? writeLease : nil
+        let response = try OwnerWriteLease.run(activeLease) {
+            try transport.send(request: request, endpoint: endpoint, preWriteVerifier: verifier)
+        }
         let remainingMs = computeRemainingMs(
             budgetMs: timeoutOverrideMs,
             elapsedNs: DispatchTime.now().uptimeNanoseconds &- startNs
