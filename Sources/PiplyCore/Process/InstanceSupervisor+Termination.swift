@@ -267,13 +267,14 @@ extension InstanceSupervisor {
         matchExecutable: Bool,
         bypassLease: Bool = false
     ) throws {
+        _ = matchExecutable
         switch inspector.observeProcess(pid: identity.pid) {
         case .gone:
             removeDirectChild(identity.pid)
             return
         case .unknown:
             throw PiplyError(code: .ambiguousTarget, message: "Cannot verify pid \(identity.pid) before SIGTERM.")
-        case let .alive(live) where !matches(live, identity, matchExecutable: matchExecutable):
+        case let .alive(live) where !live.matchesProcessInstance(identity):
             removeDirectChild(identity.pid)
             return
         case .alive:
@@ -283,7 +284,7 @@ extension InstanceSupervisor {
         try OwnerWriteLease.run(activeLease) {
             _ = kill(identity.pid, SIGTERM)
         }
-        if try waitForConfirmedExit(identity: identity, timeoutSec: timeoutSec, matchExecutable: matchExecutable) {
+        if try waitForConfirmedExit(identity: identity, timeoutSec: timeoutSec, matchExecutable: false) {
             return
         }
         switch inspector.observeProcess(pid: identity.pid) {
@@ -292,7 +293,7 @@ extension InstanceSupervisor {
             return
         case .unknown:
             throw PiplyError(code: .ambiguousTarget, message: "Cannot verify pid \(identity.pid) before SIGKILL.")
-        case let .alive(stillLive) where !matches(stillLive, identity, matchExecutable: matchExecutable):
+        case let .alive(stillLive) where !stillLive.matchesProcessInstance(identity):
             removeDirectChild(identity.pid)
             return
         case .alive:
@@ -301,7 +302,7 @@ extension InstanceSupervisor {
         try OwnerWriteLease.run(activeLease) {
             _ = kill(identity.pid, SIGKILL)
         }
-        if !(try waitForConfirmedExit(identity: identity, timeoutSec: 2.0, matchExecutable: matchExecutable)) {
+        if !(try waitForConfirmedExit(identity: identity, timeoutSec: 2.0, matchExecutable: false)) {
             throw PiplyError(code: .gracefulTimeout, message: "Process \(identity.pid) survived termination timeout.")
         }
     }
@@ -311,6 +312,7 @@ extension InstanceSupervisor {
         timeoutSec: Double,
         matchExecutable: Bool
     ) throws -> Bool {
+        _ = matchExecutable
         let isDirect = isDirectChild(identity.pid)
         let deadline = Date().addingTimeInterval(timeoutSec)
         var sawUnknown = false
@@ -323,7 +325,7 @@ extension InstanceSupervisor {
             case .gone:
                 removeDirectChild(identity.pid)
                 return true
-            case let .alive(live) where !matches(live, identity, matchExecutable: matchExecutable):
+            case let .alive(live) where !live.matchesProcessInstance(identity):
                 removeDirectChild(identity.pid)
                 return true
             case .alive:
@@ -337,10 +339,6 @@ extension InstanceSupervisor {
             throw PiplyError(code: .ambiguousTarget, message: "Unable to confirm exit of pid \(identity.pid).")
         }
         return false
-    }
-
-    private func matches(_ live: ProcessIdentity, _ expected: ProcessIdentity, matchExecutable: Bool) -> Bool {
-        matchExecutable ? live.matchesStableIdentity(expected) : live.matchesProcessInstance(expected)
     }
 
     func isPortOccupiedExternally(endpoint: HostPort) -> Bool {

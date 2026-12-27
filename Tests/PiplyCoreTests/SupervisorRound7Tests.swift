@@ -242,12 +242,53 @@ final class SupervisorRound7Tests: XCTestCase {
         try AtomicFileWriter.writePrivate(try JSONEncoder().encode(ambRec), to: paths.pidStateURL(for: "w1"))
 
         // Wait until wrapper execs into Python, then verify Stop kills the live Python child (not alreadyGone).
-        Thread.sleep(forTimeInterval: 0.5)
-        let pyIdent = try XCTUnwrap(DarwinProcessInspector().liveIdentity(pid: pending.pid))
+        let waitDeadline = Date().addingTimeInterval(2.5)
+        var pyIdent = shellIdent
+        while Date() < waitDeadline {
+            if let cur = DarwinProcessInspector().liveIdentity(pid: pending.pid),
+               cur.executablePath != shellIdent.executablePath {
+                pyIdent = cur
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
         XCTAssertNotEqual(pyIdent.executablePath, shellIdent.executablePath)
         let sup = InstanceSupervisor(paths: paths, ownerTag: "app")
         try sup.stop(instanceId: "w1")
         XCTAssertNil(try sup.readPidState(instanceId: "w1"))
+        XCTAssertEqual(DarwinProcessInspector().observeProcess(pid: pending.pid), .gone)
+    }
+
+    func testStopKillsChildThatExecsDuringGracefulQuitOrAfterSigterm() throws {
+        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
+        try paths.ensureDirectories()
+        let port = try FakeSOCKS5Fixture.allocateFreePort()
+        let pySrv = root.appendingPathComponent("r10-py.py")
+        try FakeSOCKS5Fixture.writeScript(at: pySrv, port: port)
+        let trapWrap = root.appendingPathComponent("r10-trap.sh")
+        let script = "#!/bin/sh\ntrap 'exec /usr/bin/python3 \"\(pySrv.path)\"' TERM\nsleep 10\n"
+        try AtomicFileWriter.writePrivate(Data(script.utf8), to: trapWrap)
+        chmod(trapWrap.path, 0o700)
+        try InstanceStore(paths: paths).create(makeInstance(id: "w2", port: port, executable: trapWrap.path))
+
+        let pending = try GatedSpawner().begin(request: GatedSpawnRequest(
+            executablePath: trapWrap.path,
+            arguments: [trapWrap.path],
+            workingDirectory: root.path,
+            environment: ["PATH": "/usr/bin:/bin"],
+            logPath: "",
+            discardStdio: true
+        ))
+        try GatedSpawner().commit(pending: pending)
+        Thread.sleep(forTimeInterval: 0.08)
+        let shellIdent = try XCTUnwrap(DarwinProcessInspector().liveIdentity(pid: pending.pid))
+        let ambRec = makeAmbiguousRecord(id: "w2", ident: shellIdent, expected: trapWrap.path, paths: paths)
+        try AtomicFileWriter.writePrivate(try JSONEncoder().encode(ambRec), to: paths.pidStateURL(for: "w2"))
+
+        // Wrapper traps SIGTERM and execs into Python during Stop; Stop must SIGKILL and confirm .gone (R10-P1-01).
+        let sup = InstanceSupervisor(paths: paths, ownerTag: "app")
+        try sup.stop(instanceId: "w2", timeoutSec: 1) { _ in false }
+        XCTAssertNil(try sup.readPidState(instanceId: "w2"))
         XCTAssertEqual(DarwinProcessInspector().observeProcess(pid: pending.pid), .gone)
     }
 
