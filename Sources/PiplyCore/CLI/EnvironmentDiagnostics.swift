@@ -105,7 +105,7 @@ public struct EnvironmentDiagnosticsSnapshot: Sendable, Codable, Equatable {
         if paths.isTestMode {
             linkObs = .isolatedInTestMode
         } else {
-            let expected = expectedCLIPath ?? "/Applications/Piply.app/Contents/MacOS/piply"
+            let expected = expectedCLIPath ?? defaultExpectedCLIPath()
             linkObs = inspectCLISymlink(
                 directories: ["/opt/homebrew/bin", "/usr/local/bin"],
                 expectedDestination: expected
@@ -121,6 +121,29 @@ public struct EnvironmentDiagnosticsSnapshot: Sendable, Codable, Equatable {
             onlineOwnerReachable: online,
             cliSymlinkStatus: linkObs.statusCode
         )
+    }
+
+    /// Resolves the companion `Contents/MacOS/piply` path for custom `.app` install locations (R3-P3-01).
+    public static func defaultExpectedCLIPath(
+        bundleURL: URL = Bundle.main.bundleURL,
+        argv0: String? = CommandLine.arguments.first
+    ) -> String {
+        if bundleURL.pathExtension == "app" {
+            return bundleURL.appendingPathComponent("Contents/MacOS/piply").standardizedFileURL.path
+        }
+        if let argv0, !argv0.isEmpty {
+            let cwd = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            let resolved = URL(fileURLWithPath: canonicalPath(argv0, relativeTo: cwd))
+            let macOSDir = resolved.deletingLastPathComponent()
+            let contentsDir = macOSDir.deletingLastPathComponent()
+            let appBundle = contentsDir.deletingLastPathComponent()
+            if macOSDir.lastPathComponent == "MacOS",
+               contentsDir.lastPathComponent == "Contents",
+               appBundle.pathExtension == "app" {
+                return macOSDir.appendingPathComponent("piply").standardizedFileURL.path
+            }
+        }
+        return "/Applications/Piply.app/Contents/MacOS/piply"
     }
 
     /// Inspects candidate directories using parent-relative symlink resolution (never process CWD).

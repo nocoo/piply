@@ -1,10 +1,11 @@
 import Foundation
 
 extension CLICommands {
-    /// Streams complete newline-terminated log lines immediately while retaining incomplete trailing lines
-    /// and split multi-byte UTF-8 sequences in `carryover` across reads and handling rotation/truncation (P2-15).
+    /// Emits up to `initialMaxLines` bounded tail lines on entry (preserving incomplete trailing bytes
+    /// in `carryover`), then streams complete appended lines while handling rotation/truncation (P2-15/R3-P2-03).
     static func followLogs(
         logURL: URL,
+        initialMaxLines: Int = 100,
         redactor: LogRedactor,
         parsed: ParsedCLIArgs,
         onStreamLine: (@Sendable (String) -> Void)? = nil
@@ -12,13 +13,26 @@ extension CLICommands {
         let maxEvents = (try parsed.parsePositiveIntFlag("--max-events", min: 1, max: 1000)) ?? 50
         let timeoutSec = (try parsed.parsePositiveIntFlag("--timeout", min: 1, max: 60)) ?? 3
         let deadline = Date().addingTimeInterval(Double(timeoutSec))
-        var emitted: [String] = []
-        var emittedCount = 0
         var offset: UInt64 = 0
         var lastInode: UInt64?
         var carryover = Data()
 
-        while emittedCount < maxEvents && Date() < deadline {
+        let initialLines = seedInitialFollowTail(
+            logURL: logURL,
+            maxLines: initialMaxLines,
+            offset: &offset,
+            lastInode: &lastInode,
+            carryover: &carryover
+        )
+        var emitState = FollowEmitState(
+            redactor: redactor,
+            json: parsed.jsonOutput,
+            maxEvents: maxEvents,
+            onStreamLine: onStreamLine
+        )
+        emitState.emit(initialLines, offset: offset, inode: lastInode ?? 0)
+
+        while emitState.emittedCount < maxEvents && Date() < deadline {
             let chunk = readIncrementalChunk(
                 logURL: logURL,
                 offset: &offset,
@@ -28,27 +42,62 @@ extension CLICommands {
             if !chunk.isEmpty {
                 carryover.append(chunk)
                 let lines = extractCompleteLines(from: &carryover)
-                for rawLine in lines where emittedCount < maxEvents {
-                    let clean = redactor.redactAndSanitize(rawLine)
-                    let formatted = formatFollowLine(
-                        clean,
-                        offset: offset,
-                        inode: lastInode ?? 0,
-                        json: parsed.jsonOutput
-                    )
-                    if let onStreamLine {
-                        onStreamLine(formatted)
-                    } else {
-                        emitted.append(formatted)
-                    }
-                    emittedCount += 1
-                }
+                emitState.emit(lines, offset: offset, inode: lastInode ?? 0)
             }
-            if emittedCount >= maxEvents { break }
+            if emitState.emittedCount >= maxEvents { break }
             Thread.sleep(forTimeInterval: 0.05)
         }
-        let out = emitted.isEmpty ? "" : emitted.joined(separator: "\n") + "\n"
+        let out = emitState.emitted.isEmpty ? "" : emitState.emitted.joined(separator: "\n") + "\n"
         return CLIExecutionResult(exitCode: 0, stdout: out)
+    }
+
+    private struct FollowEmitState {
+        let redactor: LogRedactor
+        let json: Bool
+        let maxEvents: Int
+        let onStreamLine: (@Sendable (String) -> Void)?
+        var emitted: [String] = []
+        var emittedCount = 0
+
+        mutating func emit(_ lines: [String], offset: UInt64, inode: UInt64) {
+            for rawLine in lines where emittedCount < maxEvents {
+                let clean = redactor.redactAndSanitize(rawLine)
+                let formatted = formatFollowLine(clean, offset: offset, inode: inode, json: json)
+                if let onStreamLine {
+                    onStreamLine(formatted)
+                } else {
+                    emitted.append(formatted)
+                }
+                emittedCount += 1
+            }
+        }
+    }
+
+    private static func seedInitialFollowTail(
+        logURL: URL,
+        maxLines: Int,
+        offset: inout UInt64,
+        lastInode: inout UInt64?,
+        carryover: inout Data
+    ) -> [String] {
+        guard FileManager.default.fileExists(atPath: logURL.path) else { return [] }
+        let inode = LogSinkManager.currentInode(at: logURL)
+        guard let handle = try? FileHandle(forReadingFrom: logURL) else { return [] }
+        defer { try? handle.close() }
+        let fileSize = (try? handle.seekToEnd()) ?? 0
+        if inode != 0 { lastInode = inode }
+        offset = fileSize
+        guard fileSize > 0 else { return [] }
+        let windowBytes: UInt64 = 262_144
+        let startOffset = fileSize > windowBytes ? fileSize - windowBytes : 0
+        try? handle.seek(toOffset: startOffset)
+        var data = (try? handle.read(upToCount: Int(fileSize - startOffset))) ?? Data()
+        if startOffset > 0, let firstNL = data.firstIndex(of: 0x0A) {
+            data.removeSubrange(data.startIndex...firstNL)
+        }
+        let lines = extractCompleteLines(from: &data)
+        carryover = data
+        return maxLines > 0 ? Array(lines.suffix(maxLines)) : []
     }
 
     private static func readIncrementalChunk(

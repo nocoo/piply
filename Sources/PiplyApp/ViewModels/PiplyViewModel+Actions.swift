@@ -147,11 +147,19 @@ extension PiplyViewModel {
         let verifier = self.verifier
         let opts = SOCKS5ProbeOptions(timeoutMs: config.probeTimeoutMs)
         let epoch = visibilityEpoch
+        let gate = workerGate
         let queue = telemetryQueue
+        guard !gate.isFrozen() else { return }
         detailTasks["probe-\(id)"]?.cancel()
         detailTasks["probe-\(id)"] = Task { [weak self] in
-            let report = await withCheckedContinuation { cont in
+            gate.enterWork()
+            let report: SOCKS5ProbeReport? = await withCheckedContinuation { cont in
                 queue.async {
+                    defer { gate.leaveWork() }
+                    guard gate.isValid(epoch: epoch) else {
+                        cont.resume(returning: nil)
+                        return
+                    }
                     cont.resume(returning: verifier.probe(
                         endpoint: snap.instance.socksEndpoint,
                         expectedPid: snap.pid,
@@ -159,7 +167,7 @@ extension PiplyViewModel {
                     ))
                 }
             }
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, let report else { return }
             await MainActor.run {
                 guard let self, self.isUIVisible, self.visibilityEpoch == epoch else { return }
                 self.probeReports[id] = report

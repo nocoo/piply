@@ -45,6 +45,42 @@ public enum TemplateRenderer {
         try validateValue(value, for: definition)
     }
 
+    /// Merges UI editor changes with existing instance variables: untouched keys keep their exact presence
+    /// and value (including explicit `""`), and required variables validate against `explicit ?? defaultValue`.
+    public static func mergeAndValidateEditorVariables(
+        definitions: [TemplateVariable],
+        existing: [String: String],
+        editedValues: [String: String],
+        editedNames: Set<String>
+    ) throws -> [String: String] {
+        var result = existing
+        for def in definitions {
+            if !editedNames.contains(def.name) {
+                let effective = result[def.name] ?? def.defaultValue
+                if let effective {
+                    try validateValue(effective, for: def)
+                } else if def.required == true {
+                    throw PiplyError(code: .invalidArgs, message: "Required parameter '\(def.name)' is missing.")
+                }
+                continue
+            }
+            let raw = editedValues[def.name] ?? ""
+            let candidate = def.type == .string ? raw : raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if candidate.isEmpty {
+                result.removeValue(forKey: def.name)
+                if let fallback = def.defaultValue {
+                    try validateValue(fallback, for: def)
+                } else if def.required == true {
+                    throw PiplyError(code: .invalidArgs, message: "Required parameter '\(def.name)' is missing.")
+                }
+            } else {
+                try validateValue(candidate, for: def)
+                result[def.name] = candidate
+            }
+        }
+        return result
+    }
+
     private static func resolveVariables(
         definitions: [TemplateVariable],
         values: [String: String]

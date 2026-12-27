@@ -392,6 +392,7 @@ enum CLICommands {
         if parsed.hasFlag("-f") || parsed.hasFlag("--follow") {
             return try followLogs(
                 logURL: logURL,
+                initialMaxLines: maxLines,
                 redactor: redactor,
                 parsed: parsed,
                 onStreamLine: ctx.onStreamLine

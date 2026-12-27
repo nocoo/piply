@@ -281,29 +281,21 @@ struct InstanceEditorSheet: View {
     }
 
     private func validatedUserVariables() throws -> [String: String] {
-        var result = variableValues
-        for variable in editableVariables {
-            let raw = result[variable.name] ?? ""
-            let effective: String
-            if !editedVariableNames.contains(variable.name) {
-                // Preserve exact unedited values verbatim without trimming (P1-09).
-                effective = raw
-            } else if variable.type == .string {
-                effective = raw
-            } else {
-                effective = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-            if effective.isEmpty {
-                if variable.required == true {
-                    throw PiplyError(code: .invalidArgs, message: "Required parameter '\(variable.name)' is missing.")
-                }
-                result.removeValue(forKey: variable.name)
-            } else {
-                try TemplateRenderer.validateVariable(effective, definition: variable)
-                result[variable.name] = effective
-            }
+        let initialVariables: [String: String]
+        switch existing?.configSource {
+        case let .some(.template(tpl)):
+            initialVariables = tpl.variables
+        case let .some(.none(args)):
+            initialVariables = args
+        default:
+            initialVariables = [:]
         }
-        return result
+        return try TemplateRenderer.mergeAndValidateEditorVariables(
+            definitions: editableVariables,
+            existing: initialVariables,
+            editedValues: variableValues,
+            editedNames: editedVariableNames
+        )
     }
 
     private static func modeLabel(_ mode: String) -> String {

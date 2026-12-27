@@ -12,6 +12,7 @@ extension PiplyViewModel {
         let reg = registry
         let sup = supervisor
         let engine = capabilityEngine
+        let epoch = visibilityEpoch
         busyInstanceIds.insert(instanceId)
         runOnWorkQueue { [weak self] in
             do {
@@ -30,6 +31,7 @@ extension PiplyViewModel {
                 Task { @MainActor in
                     guard let self else { return }
                     self.busyInstanceIds.remove(instanceId)
+                    guard self.isUIVisible, self.visibilityEpoch == epoch else { return }
                     if plan.requiresExternalPersistenceConfirmation {
                         self.pendingExitSwitchPlan = plan
                         onNeedsConfirmation?()
@@ -40,7 +42,8 @@ extension PiplyViewModel {
             } catch {
                 Task { @MainActor in
                     self?.busyInstanceIds.remove(instanceId)
-                    self?.errorNotice = "\(error)"
+                    guard let self, self.isUIVisible, self.visibilityEpoch == epoch else { return }
+                    self.errorNotice = "\(error)"
                 }
             }
         }
@@ -94,7 +97,7 @@ extension PiplyViewModel {
         let engine = capabilityEngine
         let sup = supervisor
         let epoch = visibilityEpoch
-        runOnWorkQueue { [weak self] in
+        runOnTelemetryQueue(epoch: epoch) { [weak self] in
             let pinned = try? sup.readPidState(instanceId: instanceId)
             do {
                 let res = try engine.invoke(
@@ -136,6 +139,7 @@ extension PiplyViewModel {
         let reg = registry
         let sup = supervisor
         let engine = capabilityEngine
+        let epoch = visibilityEpoch
         runOnWorkQueue { [weak self] in
             do {
                 guard let inst = try store.get(id: instanceId) else { return }
@@ -148,11 +152,13 @@ extension PiplyViewModel {
                     pinnedState: pinned
                 )
                 Task { @MainActor in
-                    self?.pendingFlowCutPlan = plan
+                    guard let self, self.isUIVisible, self.visibilityEpoch == epoch else { return }
+                    self.pendingFlowCutPlan = plan
                 }
             } catch {
                 Task { @MainActor in
-                    self?.errorNotice = "\(error)"
+                    guard let self, self.isUIVisible, self.visibilityEpoch == epoch else { return }
+                    self.errorNotice = "\(error)"
                 }
             }
         }
@@ -210,11 +216,14 @@ extension PiplyViewModel {
         let sup = supervisor
         let epoch = visibilityEpoch
         let gate = workerGate
-        let queue = telemetryQueue
-        queue.async { [weak self] in
-            guard gate.isValid(epoch: epoch) else { return }
+        runOnTelemetryQueue(epoch: epoch) { [weak self] in
             let pinned = try? sup.readPidState(instanceId: inst.id)
-            let rep = engine.runPassiveDoctor(plugin: plugin, instance: inst, pinnedState: pinned, budgetSec: 9.0)
+            let rep = engine.runPassiveDoctor(
+                plugin: plugin,
+                instance: inst,
+                pinnedState: pinned,
+                budgetSec: 9.0
+            ) { !gate.isValid(epoch: epoch) }
             Task { @MainActor in
                 guard let self, self.isUIVisible, self.visibilityEpoch == epoch else { return }
                 self.pluginDoctorByPlugin[pluginId] = rep

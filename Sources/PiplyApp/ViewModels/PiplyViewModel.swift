@@ -243,6 +243,17 @@ final class PiplyViewModel {
         }
     }
 
+    func runOnTelemetryQueue(epoch: Int? = nil, _ block: @escaping @Sendable () -> Void) {
+        let gate = workerGate
+        guard !gate.isFrozen() else { return }
+        gate.enterWork()
+        telemetryQueue.async {
+            defer { gate.leaveWork() }
+            if let epoch, !gate.isValid(epoch: epoch) { return }
+            block()
+        }
+    }
+
     func updateOnDemandPolling() {
         visibilityEpoch = workerGate.updateVisibility(visible: isUIVisible)
         refreshTask?.cancel()
@@ -265,6 +276,8 @@ final class PiplyViewModel {
             flowsErrorByInstance.removeAll()
             logsByInstance.removeAll()
             pluginDoctorByPlugin.removeAll()
+            pendingExitSwitchPlan = nil
+            pendingFlowCutPlan = nil
         }
     }
 }
@@ -294,8 +307,11 @@ private extension PiplyViewModel {
         let sup = supervisor
         let gate = workerGate
         let queue = telemetryQueue
+        guard !gate.isFrozen() else { return }
+        gate.enterWork()
         let captured = await withCheckedContinuation { continuation in
             queue.async {
+                defer { gate.leaveWork() }
                 var nextTelemetry: [String: InstanceTelemetryState] = [:]
                 for snap in currentSnaps where snap.observedState == .running {
                     guard gate.isValid(epoch: expectedEpoch) else { break }

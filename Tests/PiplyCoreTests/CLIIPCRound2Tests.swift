@@ -259,6 +259,96 @@ final class CLIIPCRound2Tests: XCTestCase {
         XCTAssertNoThrow(try TemplateRenderer.validateVariable("10801", definition: portDef))
         XCTAssertThrowsError(try TemplateRenderer.validateVariable("not-a-port", definition: portDef))
     }
+
+    func testFollowLogsRespectsInitialTailCount() throws {
+        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
+        try paths.ensureDirectories()
+        let env = ["PIPLY_TEST_MODE": "1", "PIPLY_CONFIG_DIR": root.path]
+        try InstanceStore(paths: paths).create(makeFixtureInstance(id: "lf2", port: 47961, executable: "/usr/bin/true"))
+        let logURL = paths.logFileURL(for: "lf2")
+        try AtomicFileWriter.writePrivate(Data("old1\nold2\nlatest\n".utf8), to: logURL)
+
+        let res1 = CLIRouter.execute(
+            arguments: ["logs", "lf2", "-n", "1", "-f", "--max-events", "1", "--timeout", "1"],
+            environment: env
+        )
+        XCTAssertEqual(res1.exitCode, 0)
+        XCTAssertEqual(res1.stdout, "latest\n")
+
+        try AtomicFileWriter.writePrivate(Data("a\nb\nc\nd\ne\n".utf8), to: logURL)
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.12) {
+            guard let handle = try? FileHandle(forWritingTo: logURL) else { return }
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: Data("f\n".utf8))
+        }
+        let res2 = CLIRouter.execute(
+            arguments: ["logs", "lf2", "-n", "2", "-f", "--max-events", "3", "--timeout", "2"],
+            environment: env
+        )
+        XCTAssertEqual(res2.exitCode, 0)
+        XCTAssertEqual(res2.stdout, "d\ne\nf\n")
+    }
+
+    func testEditorVariableMergeAndCustomAppPath() throws {
+        let defs = [
+            TemplateVariable(name: "opt_empty", type: .string, escape: nil, required: false, defaultValue: nil),
+            TemplateVariable(name: "req_def", type: .port, escape: nil, required: true, defaultValue: "10801"),
+            TemplateVariable(name: "req_none", type: .string, escape: nil, required: true, defaultValue: nil)
+        ]
+        let merged = try TemplateRenderer.mergeAndValidateEditorVariables(
+            definitions: defs,
+            existing: ["opt_empty": "", "req_none": "keep"],
+            editedValues: ["opt_empty": "", "req_none": "keep"],
+            editedNames: []
+        )
+        XCTAssertEqual(merged["opt_empty"], "")
+        XCTAssertNil(merged["req_def"])
+        XCTAssertEqual(merged["req_none"], "keep")
+        let clearedDef = try TemplateRenderer.mergeAndValidateEditorVariables(
+            definitions: defs,
+            existing: ["opt_empty": "x", "req_def": "10802", "req_none": "k"],
+            editedValues: ["opt_empty": "", "req_def": "   ", "req_none": "k"],
+            editedNames: ["opt_empty", "req_def"]
+        )
+        XCTAssertNil(clearedDef["opt_empty"])
+        XCTAssertNil(clearedDef["req_def"])
+        XCTAssertThrowsError(try TemplateRenderer.mergeAndValidateEditorVariables(
+            definitions: defs,
+            existing: [:],
+            editedValues: ["req_none": ""],
+            editedNames: ["req_none"]
+        )) { XCTAssertEqual(($0 as? PiplyError)?.code, .invalidArgs) }
+        XCTAssertThrowsError(try TemplateRenderer.mergeAndValidateEditorVariables(
+            definitions: defs,
+            existing: [:],
+            editedValues: [:],
+            editedNames: []
+        )) { XCTAssertEqual(($0 as? PiplyError)?.code, .invalidArgs) }
+    }
+
+    func testDefaultExpectedCLIPathResolvesCustomAppBundles() {
+        let customApp = URL(fileURLWithPath: "/Users/test/Apps/Piply.app")
+        let nonApp = URL(fileURLWithPath: "/tmp")
+        XCTAssertEqual(
+            EnvironmentDiagnosticsSnapshot.defaultExpectedCLIPath(bundleURL: customApp, argv0: nil),
+            "/Users/test/Apps/Piply.app/Contents/MacOS/piply"
+        )
+        XCTAssertEqual(
+            EnvironmentDiagnosticsSnapshot.defaultExpectedCLIPath(
+                bundleURL: nonApp,
+                argv0: "/Users/test/Apps/Piply.app/Contents/MacOS/piply"
+            ),
+            "/Users/test/Apps/Piply.app/Contents/MacOS/piply"
+        )
+        XCTAssertEqual(
+            EnvironmentDiagnosticsSnapshot.defaultExpectedCLIPath(
+                bundleURL: nonApp,
+                argv0: "/usr/local/bin/piply"
+            ),
+            "/Applications/Piply.app/Contents/MacOS/piply"
+        )
+    }
 }
 
 private extension CLIIPCRound2Tests {
