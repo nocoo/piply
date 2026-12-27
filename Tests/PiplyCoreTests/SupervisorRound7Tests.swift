@@ -214,6 +214,72 @@ final class SupervisorRound7Tests: XCTestCase {
         XCTAssertEqual(DarwinProcessInspector().observeProcess(pid: childPid), .gone)
     }
 
+    func testWrapperDoubleExecAndLegacyAmbiguousRecordBothTerminateOnStop() throws {
+        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
+        try paths.ensureDirectories()
+        let port = try FakeSOCKS5Fixture.allocateFreePort()
+        let pySrv = root.appendingPathComponent("r9-py.py")
+        try FakeSOCKS5Fixture.writeScript(at: pySrv, port: port)
+        let wrapper = root.appendingPathComponent("r9-wrap.sh")
+        let wrapBody = "#!/bin/sh\nsleep 0.35\nexec /usr/bin/python3 \"\(pySrv.path)\"\n"
+        try AtomicFileWriter.writePrivate(Data(wrapBody.utf8), to: wrapper)
+        chmod(wrapper.path, 0o700)
+        try InstanceStore(paths: paths).create(makeInstance(id: "w1", port: port, executable: wrapper.path))
+
+        // Spawn wrapper directly, seed quarantined ambiguous record with intermediate /bin/sh and nil flag (R9-P1-01).
+        let pending = try GatedSpawner().begin(request: GatedSpawnRequest(
+            executablePath: wrapper.path,
+            arguments: [wrapper.path],
+            workingDirectory: root.path,
+            environment: ["PATH": "/usr/bin:/bin"],
+            logPath: "",
+            discardStdio: true
+        ))
+        try GatedSpawner().commit(pending: pending)
+        Thread.sleep(forTimeInterval: 0.08)
+        let shellIdent = try XCTUnwrap(DarwinProcessInspector().liveIdentity(pid: pending.pid))
+        let ambRec = makeAmbiguousRecord(id: "w1", ident: shellIdent, expected: wrapper.path, paths: paths)
+        try AtomicFileWriter.writePrivate(try JSONEncoder().encode(ambRec), to: paths.pidStateURL(for: "w1"))
+
+        // Wait until wrapper execs into Python, then verify Stop kills the live Python child (not alreadyGone).
+        Thread.sleep(forTimeInterval: 0.5)
+        let pyIdent = try XCTUnwrap(DarwinProcessInspector().liveIdentity(pid: pending.pid))
+        XCTAssertNotEqual(pyIdent.executablePath, shellIdent.executablePath)
+        let sup = InstanceSupervisor(paths: paths, ownerTag: "app")
+        try sup.stop(instanceId: "w1")
+        XCTAssertNil(try sup.readPidState(instanceId: "w1"))
+        XCTAssertEqual(DarwinProcessInspector().observeProcess(pid: pending.pid), .gone)
+    }
+
+    private func makeAmbiguousRecord(
+        id: String,
+        ident: ProcessIdentity,
+        expected: String,
+        paths: ConfigPaths
+    ) -> RuntimePidState {
+        RuntimePidState(
+            instanceId: id,
+            state: .ambiguous,
+            operationId: "op-\(id)",
+            generation: 1,
+            owner: "app",
+            pid: ident.pid,
+            pgid: ident.pgid,
+            sid: ident.sid,
+            uid: ident.uid,
+            executablePath: ident.executablePath,
+            expectedExecutablePath: expected,
+            startTimeEpochUs: ident.startTimeEpochUs,
+            logPath: paths.logFileURL(for: id).path,
+            logStartOffset: 0,
+            renderedConfigPath: nil,
+            pluginSource: .builtIn,
+            manifestSHA256: "m1",
+            startedAtEpochSec: Date().timeIntervalSince1970,
+            preExecTransitionPending: nil
+        )
+    }
+
     private func makePreSpawnRecord(id: String, renderPath: String, paths: ConfigPaths) -> RuntimePidState {
         RuntimePidState(
             instanceId: id,

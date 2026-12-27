@@ -437,13 +437,11 @@ extension InstanceSupervisor {
         if live.matchesStableIdentity(ident) {
             return PreparedStopTarget(record: record, prevState: effectiveState, identity: ident, alreadyGone: false)
         }
-        if (effectiveState == .pendingExec || effectiveState == .starting || record.preExecTransitionPending == true)
-            && live.pid == ident.pid
-            && live.startTimeEpochUs == ident.startTimeEpochUs
-            && live.uid == ident.uid {
+        // Same kernel process instance (pid, startTimeEpochUs, uid) whose image changed via exec (R9-P1-01):
+        // never misclassify as alreadyGone/PID-reuse and delete the PID record while still alive.
+        if live.pid == ident.pid && live.startTimeEpochUs == ident.startTimeEpochUs && live.uid == ident.uid {
             var updated = record
             updated.executablePath = live.executablePath
-            updated.preExecTransitionPending = false
             return PreparedStopTarget(record: updated, prevState: effectiveState, identity: live, alreadyGone: false)
         }
         cleanupIfMatches(record, bypassLease: bypassLease)

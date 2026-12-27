@@ -436,12 +436,10 @@ extension InstanceSupervisor {
                 try writePidState(record)
             }
             watchAdoptedIfAppOwner(instanceId: instanceId, generation: record.generation, identity: ident)
-        case let .alive(live) where record.preExecTransitionPending == true
-            && live.pid == ident.pid
+        case let .alive(live) where live.pid == ident.pid
             && live.startTimeEpochUs == ident.startTimeEpochUs
             && live.uid == ident.uid:
             record.executablePath = live.executablePath
-            record.preExecTransitionPending = false
             record.stopOriginState = nil
             record.state = .ambiguous
             try writePidState(record)
@@ -473,7 +471,6 @@ extension InstanceSupervisor {
                 && live.startTimeEpochUs == record.startTimeEpochUs
                 && live.uid == record.uid:
                 quarantined.executablePath = live.executablePath
-                quarantined.preExecTransitionPending = false
             case .alive, .unknown:
                 break
             }
