@@ -72,7 +72,7 @@ public final class InstanceSupervisor: @unchecked Sendable {
         guard let ident = record.identity,
               let live = inspector.liveIdentity(pid: ident.pid),
               live.matchesStableIdentity(ident) else {
-            return makeSnapshot(instance: instance, state: .stopped, record: record)
+            return makeSnapshot(instance: instance, state: .stopped)
         }
         let signal = latestLogSignal(instance: instance, record: record)
         let obs: ObservedState = record.state == .stopping ? .stopping : .running
@@ -262,7 +262,13 @@ public final class InstanceSupervisor: @unchecked Sendable {
         if case let .loopbackTCP(ctrl) = instance.controlEndpoint {
             privatePorts.insert(ctrl.port)
         }
-        let sockets = inspector.listeningSockets(pid: identity.pid)
+        let deadline = Date().addingTimeInterval(0.35)
+        var sockets = inspector.listeningSockets(pid: identity.pid)
+        while sockets.isEmpty && Date() < deadline {
+            if inspector.liveIdentity(pid: identity.pid) == nil { break }
+            Thread.sleep(forTimeInterval: 0.02)
+            sockets = inspector.listeningSockets(pid: identity.pid)
+        }
         try BindAuditor.audit(
             sockets: sockets,
             policy: instance.bindPolicy,
