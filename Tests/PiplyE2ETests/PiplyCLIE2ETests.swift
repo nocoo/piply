@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import XCTest
@@ -121,14 +122,7 @@ final class PiplyCLIE2ETests: XCTestCase {
         XCTAssertTrue(inspect.stdout.contains("rttMs"))
         XCTAssertFalse(inspect.stdout.contains("LEAK_SHOULD_NOT_APPEAR"))
 
-        let sw = try runCLI(bin: bin, configDir: cfgDir.path, args: ["switch", "e2e1", "us2", "--json"])
-        XCTAssertEqual(sw.exitCode, 0, sw.stdout + sw.stderr)
-        XCTAssertTrue(sw.stdout.contains("\"outcome\":\"applied\""))
-
-        let cutArgs = ["cut-flows", "e2e1", "--name", "example.com", "--yes", "--json"]
-        let cut = try runCLI(bin: bin, configDir: cfgDir.path, args: cutArgs)
-        XCTAssertEqual(cut.exitCode, 0, cut.stdout + cut.stderr)
-        XCTAssertTrue(cut.stdout.contains("\"closed\":2"))
+        try assertAcceptedMutations(bin: bin, configDir: cfgDir, instanceId: "e2e1")
 
         for tailCmd in [
             ["plugin", "doctor", "yamabiko", "--instance", "e2e1", "--json"],
@@ -141,6 +135,56 @@ final class PiplyCLIE2ETests: XCTestCase {
 }
 
 private extension PiplyCLIE2ETests {
+    func assertAcceptedMutations(bin: String, configDir: URL, instanceId: String) throws {
+        let swArgs = ["switch", instanceId, "us2", "--json"]
+        let unacceptedSw = try runCLI(bin: bin, configDir: configDir.path, args: swArgs)
+        XCTAssertNotEqual(unacceptedSw.exitCode, 0)
+        XCTAssertTrue(unacceptedSw.stdout.contains("CAPABILITY_UNSUPPORTED"))
+        try writeAcceptanceReceipt(configDir: configDir, instanceId: instanceId, pluginId: "yamabiko")
+
+        let sw = try runCLI(bin: bin, configDir: configDir.path, args: swArgs)
+        XCTAssertEqual(sw.exitCode, 0, sw.stdout + sw.stderr)
+        XCTAssertTrue(sw.stdout.contains("\"outcome\":\"applied\""))
+
+        let cut = try runCLI(
+            bin: bin,
+            configDir: configDir.path,
+            args: ["cut-flows", instanceId, "--name", "example.com", "--yes", "--json"]
+        )
+        XCTAssertEqual(cut.exitCode, 0, cut.stdout + cut.stderr)
+        XCTAssertTrue(cut.stdout.contains("\"closed\":2"))
+    }
+
+    func writeAcceptanceReceipt(configDir: URL, instanceId: String, pluginId: String) throws {
+        let pidURL = configDir.appendingPathComponent("runtime/\(instanceId).pid.json")
+        let pidRaw = try JSONSerialization.jsonObject(with: Data(contentsOf: pidURL)) as? [String: Any]
+        let exePath = try XCTUnwrap(pidRaw?["executablePath"] as? String)
+        let manifestSHA = try XCTUnwrap(pidRaw?["manifestSHA256"] as? String)
+        let resolvedExe = URL(fileURLWithPath: exePath).standardizedFileURL.resolvingSymlinksInPath()
+        let exeSHA = SHA256.hash(data: try Data(contentsOf: resolvedExe))
+            .map { String(format: "%02x", $0) }.joined()
+        let registry: [String: Any] = [
+            "schemaVersion": 1,
+            "entries": [
+                pluginId: [
+                    "schemaVersion": 1,
+                    "pluginId": pluginId,
+                    "candidatePath": resolvedExe.path,
+                    "candidateSHA256": exeSHA,
+                    "manifestSHA256": manifestSHA,
+                    "wireVersion": "8",
+                    "versionHeader": "yamabiko test wire=8",
+                    "l2WritesVerified": true,
+                    "verifiedAt": "2026-12-27T00:00:00Z"
+                ]
+            ]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: registry, options: [.prettyPrinted, .sortedKeys])
+        let receiptURL = configDir.appendingPathComponent("accepted-upgrades.json")
+        try data.write(to: receiptURL, options: .atomic)
+        chmod(receiptURL.path, 0o600)
+    }
+
     struct ProcessOutput {
         let exitCode: Int32
         let stdout: String

@@ -106,13 +106,15 @@ final class PiplyIntegrationTests: XCTestCase {
             controlEndpoint: .loopbackTCP(HostPort(host: "127.0.0.1", port: portB))
         )
 
+        let pinnedA = makeRunningPidState(instance: inst, plugin: plugin, identity: identA)
         XCTAssertThrowsError(try CapabilityEngine().invoke(
             plugin: plugin,
             instance: inst,
             operationId: "exits.select",
             inputs: ["exitName": "us2"],
             policy: .explicitMutation,
-            expectedIdentity: identA
+            expectedIdentity: identA,
+            pinnedState: pinnedA
         )) { err in
             XCTAssertEqual((err as? PiplyError)?.code, .identityUnverified)
         }
@@ -436,5 +438,37 @@ private extension PiplyIntegrationTests {
         threading.Thread(target=run_socks, daemon=True).start()
         http.server.HTTPServer(("127.0.0.1", \(httpPort)), H).serve_forever()
         """
+    }
+
+    func makeRunningPidState(
+        instance: InstanceDefinition,
+        plugin: LoadedPlugin,
+        identity: ProcessIdentity
+    ) -> RuntimePidState {
+        RuntimePidState(
+            instanceId: instance.id,
+            state: .running,
+            operationId: "op-handoff",
+            generation: 1,
+            owner: "app",
+            pid: identity.pid,
+            pgid: identity.pgid,
+            sid: identity.sid,
+            uid: identity.uid,
+            executablePath: identity.executablePath,
+            expectedExecutablePath: identity.executablePath,
+            startTimeEpochUs: identity.startTimeEpochUs,
+            logPath: "/tmp/p.log",
+            logStartOffset: 0,
+            renderedConfigPath: nil,
+            pluginSource: plugin.source,
+            manifestSHA256: plugin.manifestSHA256,
+            startedAtEpochSec: 1,
+            launchId: "launch-handoff",
+            pinnedConfigMode: "template",
+            pinnedEndpointsResolved: true,
+            pinnedMetricsEndpoint: nil,
+            pinnedControlEndpoint: instance.controlEndpoint
+        )
     }
 }
