@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "pluginId": "yamabiko",
+  "requiredPassiveOperations": [
+    {
+      "operationId": "telemetry.metrics",
+      "expectedHttpStatus": 200,
+      "expectedContentType": "application/json",
+      "requiredProjectedKeys": ["rttMs"]
+    },
+    {
+      "operationId": "telemetry.status",
+      "expectedHttpStatus": 200,
+      "expectedContentType": "application/json",
+      "requiredProjectedKeys": ["activeExit", "exits"]
+    }
+  ],
+  "forbiddenUnresolvedDriftCount": 0
+}

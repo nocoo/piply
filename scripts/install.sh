@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# scripts/install.sh — Build, validate, and atomically install Piply.app to destination directory.
+# scripts/install.sh — Build, validate, and atomically install Piply.app using Darwin RENAME_SWAP.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -30,7 +30,6 @@ bash "$SCRIPT_DIR/build.sh" "${BUILD_ARGS[@]}"
 SOURCE_APP="$PROJECT_DIR/build/release/Piply.app"
 TARGET_APP="${DEST_DIR%/}/Piply.app"
 STAGING_APP="${DEST_DIR%/}/.Piply.app.staging.$$"
-BACKUP_APP="${DEST_DIR%/}/.Piply.app.backup.$$"
 
 cleanup() {
     rm -rf "$STAGING_APP" 2>/dev/null || true
@@ -38,29 +37,37 @@ cleanup() {
 trap cleanup EXIT
 
 mkdir -p "$DEST_DIR"
-rm -rf "$STAGING_APP" "$BACKUP_APP"
+rm -rf "$STAGING_APP"
 cp -R "$SOURCE_APP" "$STAGING_APP"
 
-# Validate staged bundle completely before touching existing install.
+# Validate staged bundle completely before replacing any existing installation.
 plutil -lint "$STAGING_APP/Contents/Info.plist" >/dev/null
 test "$(lipo -archs "$STAGING_APP/Contents/MacOS/PiplyApp")" = "arm64"
 test "$(lipo -archs "$STAGING_APP/Contents/MacOS/piply")" = "arm64"
+grep -q "minos 14.0" <<< "$(otool -l "$STAGING_APP/Contents/MacOS/PiplyApp" | grep -A3 LC_BUILD_VERSION)"
+grep -q "minos 14.0" <<< "$(otool -l "$STAGING_APP/Contents/MacOS/piply" | grep -A3 LC_BUILD_VERSION)"
 test -f "$STAGING_APP/Contents/Resources/AppIcon.icns"
 test -f "$STAGING_APP/Contents/Resources/Plugins/yamabiko/manifest.json"
 test -f "$STAGING_APP/Contents/Resources/Plugins/ssh-socks/manifest.json"
 
 if [[ -e "$TARGET_APP" ]]; then
-    mv "$TARGET_APP" "$BACKUP_APP"
-fi
+    # Single-syscall Darwin RENAME_SWAP: TARGET_APP is never absent even on sudden interruption.
+    swift - "$STAGING_APP" "$TARGET_APP" <<'SWIFT'
+import Darwin
+import Foundation
 
-if mv "$STAGING_APP" "$TARGET_APP"; then
-    rm -rf "$BACKUP_APP" 2>/dev/null || true
+let staged = CommandLine.arguments[1]
+let target = CommandLine.arguments[2]
+let rc = renameatx_np(AT_FDCWD, staged, AT_FDCWD, target, UInt32(RENAME_SWAP))
+if rc != 0 {
+    let msg = String(cString: strerror(errno))
+    fputs("ERROR: Atomic RENAME_SWAP failed: \(msg)\n", stderr)
+    exit(1)
+}
+SWIFT
+    rm -rf "$STAGING_APP"
 else
-    if [[ -e "$BACKUP_APP" ]]; then
-        mv "$BACKUP_APP" "$TARGET_APP" || true
-    fi
-    echo "ERROR: Atomic install failed; restored previous bundle." >&2
-    exit 1
+    mv "$STAGING_APP" "$TARGET_APP"
 fi
 
 echo "Installed $TARGET_APP"

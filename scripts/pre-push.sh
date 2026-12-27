@@ -72,33 +72,11 @@ for oid in "${oids[@]}"; do
     echo "[L4] black-box E2E against B1 binary"
     PIPLY_TEST_MODE=1 PIPLY_BIN="${snapshot}/b1-bins/piply" swift test --filter PiplyE2ETests
 
-    echo "[P1] package Piply.app + plist + arch + size check"
+    echo "[P1] package Piply.app + shared bundle smoke check"
     bash "$snapshot/scripts/build.sh" --prebuilt-dir "${snapshot}/b1-bins" --no-sign
     APP="build/release/Piply.app"
-    PLIST="${APP}/Contents/Info.plist"
     VERSION_STR="$(tr -d '[:space:]' < VERSION)"
-    plutil -lint "$PLIST"
-    test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")" = "PiplyApp"
-    test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")" = "ai.hexly.piply"
-    test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")" = "$VERSION_STR"
-    test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$PLIST")" = "14.0"
-    test "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$PLIST")" = "true"
-    test "$(/usr/libexec/PlistBuddy -c 'Print :LSArchitecturePriority:0' "$PLIST")" = "arm64"
-    test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$PLIST")" = "AppIcon"
-    test -f "${APP}/Contents/Resources/AppIcon.icns"
-    test -f "${APP}/Contents/Resources/Plugins/yamabiko/manifest.json"
-    test -f "${APP}/Contents/Resources/Plugins/ssh-socks/manifest.json"
-    test "$(lipo -archs "${APP}/Contents/MacOS/PiplyApp")" = "arm64"
-    test "$(lipo -archs "${APP}/Contents/MacOS/piply")" = "arm64"
-    bundle_bytes="$(find "$APP" -type f -exec stat -f%z {} + | awk '{sum+=$1} END {print sum+0}')"
-    test "$bundle_bytes" -lt 8000000
-    tmp_cfg="$(mktemp -d /tmp/piply-p1-XXXXXX)"
-    chmod 700 "$tmp_cfg"
-    app_abs="$(cd "$(dirname "$APP")" && pwd)/$(basename "$APP")"
-    test "$(cd /tmp && env -u PIPLY_TEST_PLUGINS_DIR PIPLY_TEST_MODE=1 "${app_abs}/Contents/MacOS/piply" --config-dir "$tmp_cfg" --version | tr -d '\r\n')" = "piply ${VERSION_STR}"
-    (cd /tmp && env -u PIPLY_TEST_PLUGINS_DIR PIPLY_TEST_MODE=1 "${app_abs}/Contents/MacOS/piply" --config-dir "$tmp_cfg" --skill >/dev/null)
-    (cd /tmp && env -u PIPLY_TEST_PLUGINS_DIR PIPLY_TEST_MODE=1 "${app_abs}/Contents/MacOS/piply" --config-dir "$tmp_cfg" plugin list --json) | jq -e '.ok == true and (.data | map(.id) | index("yamabiko") != null and index("ssh-socks") != null)' >/dev/null
-    rm -rf "$tmp_cfg"
+    bash "$snapshot/scripts/verify-bundle-smoke.sh" "$APP" "$VERSION_STR"
     popd >/dev/null
     cleanup
 done

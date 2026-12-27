@@ -441,33 +441,8 @@ jobs:
           chmod +x b1-bins/PiplyApp b1-bins/piply
           bash scripts/build.sh --prebuilt-dir "${PWD}/b1-bins" --no-sign
           APP="build/release/Piply.app"
-          PLIST="${APP}/Contents/Info.plist"
           VERSION_STR="$(tr -d '[:space:]' < VERSION)"
-          test -x "${APP}/Contents/MacOS/PiplyApp"
-          test -x "${APP}/Contents/MacOS/piply"
-          plutil -lint "$PLIST"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLIST")" = "PiplyApp"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PLIST")" = "ai.hexly.piply"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PLIST")" = "$VERSION_STR"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$PLIST")" = "14.0"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :LSUIElement' "$PLIST")" = "true"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :LSArchitecturePriority:0' "$PLIST")" = "arm64"
-          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$PLIST")" = "AppIcon"
-          test -f "${APP}/Contents/Resources/AppIcon.icns"
-          test -f "${APP}/Contents/Resources/Plugins/yamabiko/manifest.json"
-          test -f "${APP}/Contents/Resources/Plugins/ssh-socks/manifest.json"
-          test "$(lipo -archs "${APP}/Contents/MacOS/PiplyApp")" = "arm64"
-          test "$(lipo -archs "${APP}/Contents/MacOS/piply")" = "arm64"
-          grep -q "minos 14.0" <<< "$(otool -l "${APP}/Contents/MacOS/PiplyApp" | grep -A3 LC_BUILD_VERSION)"
-          grep -q "minos 14.0" <<< "$(otool -l "${APP}/Contents/MacOS/piply" | grep -A3 LC_BUILD_VERSION)"
-          bundle_bytes=$(find "$APP" -type f -exec stat -f%z {} + | awk '{sum+=$1} END {print sum+0}')
-          test "$bundle_bytes" -lt 8000000
-          TMP_CFG="$(mktemp -d /tmp/piply-p1-XXXXXX)"
-          trap 'rm -rf "$TMP_CFG"' EXIT
-          chmod 700 "$TMP_CFG"
-          test "$(env -u PIPLY_TEST_PLUGINS_DIR PIPLY_TEST_MODE=1 "${APP}/Contents/MacOS/piply" --config-dir "$TMP_CFG" --version | tr -d '\r\n')" = "piply ${VERSION_STR}"
-          (cd /tmp && env -u PIPLY_TEST_PLUGINS_DIR PIPLY_TEST_MODE=1 "${APP}/Contents/MacOS/piply" --config-dir "$TMP_CFG" --skill >/dev/null)
-          (cd /tmp && env -u PIPLY_TEST_PLUGINS_DIR PIPLY_TEST_MODE=1 "${APP}/Contents/MacOS/piply" --config-dir "$TMP_CFG" plugin list --json) | jq -e '.ok == true and (.data | map(.id) | index("yamabiko") != null and index("ssh-socks") != null)' >/dev/null
+          bash scripts/verify-bundle-smoke.sh "$APP" "$VERSION_STR"
       - name: Record tested SHA
         id: record-sha
         if: always()
