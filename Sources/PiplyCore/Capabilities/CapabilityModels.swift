@@ -23,9 +23,12 @@ public enum EffectPolicy: String, Sendable, Equatable {
 public enum ContractDriftKind: String, Sendable, Codable, Equatable {
     case missingRequired
     case missingOptional
+    case nullValue
     case typeMismatch
     case unexpectedStatus
+    case unexpectedContentType
     case invalidPayload
+    case reconcileMismatch
 }
 
 public struct ContractDrift: Sendable, Codable, Equatable {

@@ -1,8 +1,8 @@
 import Foundation
 
 public struct CapabilityEngine: Sendable {
-    private let transport: LocalHTTPTransport
-    private let prover: any PeerIdentityProving
+    let transport: LocalHTTPTransport
+    let prover: any PeerIdentityProving
 
     public init(
         transport: LocalHTTPTransport = LocalHTTPTransport(),
@@ -43,69 +43,75 @@ public struct CapabilityEngine: Sendable {
         inputs: [String: String] = [:],
         policy: EffectPolicy,
         expectedIdentity: ProcessIdentity? = nil,
-        includeSafeSchema: Bool = false
+        pinnedState: RuntimePidState? = nil,
+        includeSafeSchema: Bool = false,
+        timeoutOverrideMs: Int? = nil
     ) throws -> CapabilityInvocationResult {
-        guard let op = plugin.manifest.operation(id: operationId) else {
-            throw PiplyError(
-                code: .capabilityUnsupported,
-                message: "Plugin '\(plugin.manifest.id)' does not declare operation '\(operationId)'."
-            )
-        }
-        guard op.supported else {
-            let reason: String
-            if let explicit = op.unsupportedReason {
-                reason = explicit
-            } else {
-                reason = "Operation '\(operationId)' is unsupported by this plugin."
-            }
-            throw PiplyError(code: .capabilityUnsupported, message: reason)
-        }
-        guard policy.permits(op.effectClass) else {
-            let msg = "Operation '\(operationId)' (\(op.effectClass.rawValue)) disallowed under \(policy.rawValue)."
-            throw PiplyError(code: .capabilityUnsupported, message: msg)
-        }
-        guard let endpoint = resolveEndpoint(ref: op.endpointRef, instance: instance) else {
+        let op = try resolveAuthorizedOperation(plugin: plugin, operationId: operationId, policy: policy)
+        try verifyPinnedContract(plugin: plugin, pinnedState: pinnedState)
+        guard let endpoint = resolveEndpoint(ref: op.endpointRef, instance: instance, pinnedState: pinnedState) else {
             throw PiplyError(
                 code: .capabilityUnsupported,
                 message: "Instance '\(instance.id)' has no configured endpoint for '\(operationId)'."
             )
         }
-        let verifier = try buildPreWriteVerifier(op: op, endpoint: endpoint, expectedIdentity: expectedIdentity)
-        let request = try buildRequest(op: op, inputs: inputs)
+        let effectiveIdentity = try resolveVerifiedIdentity(
+            op: op,
+            expectedIdentity: expectedIdentity,
+            pinnedState: pinnedState
+        )
+        let verifier = try buildPreWriteVerifier(op: op, endpoint: endpoint, expectedIdentity: effectiveIdentity)
+        let request = try buildRequest(op: op, inputs: inputs, timeoutOverrideMs: timeoutOverrideMs)
+        let startNs = DispatchTime.now().uptimeNanoseconds
         let response = try transport.send(request: request, endpoint: endpoint, preWriteVerifier: verifier)
-        return buildInvocationResult(
+        let remainingMs = computeRemainingMs(
+            budgetMs: timeoutOverrideMs,
+            elapsedNs: DispatchTime.now().uptimeNanoseconds &- startNs
+        )
+        let resultCtx = InvocationResultContext(
             plugin: plugin,
             instance: instance,
             op: op,
-            response: response,
-            includeSafeSchema: includeSafeSchema
+            pinnedState: pinnedState,
+            includeSafeSchema: includeSafeSchema,
+            remainingMs: remainingMs
         )
+        return buildInvocationResult(ctx: resultCtx, response: response)
     }
 
     public func runPassiveDoctor(
         plugin: LoadedPlugin,
         instance: InstanceDefinition,
+        pinnedState: RuntimePidState? = nil,
         budgetSec: Double = 9.0
     ) -> PassiveDoctorReport {
-        let deadline = Date().addingTimeInterval(budgetSec)
-        let passiveOps = plugin.manifest.passiveReadOperations()
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        let budgetNs = budgetSec <= 0 ? UInt64(0) : UInt64(budgetSec * 1_000_000_000.0)
+        let deadlineNs = nowNs &+ budgetNs
+        let passiveOps = plugin.manifest.passiveReadOperations(autoSweepOnly: true)
         var items: [PassiveDoctorItem] = []
         var exhausted = false
 
         for op in passiveOps {
-            if Date() >= deadline {
+            let currentNs = DispatchTime.now().uptimeNanoseconds
+            if currentNs >= deadlineNs {
                 exhausted = true
-                items.append(PassiveDoctorItem(
-                    operationId: op.id,
-                    status: .timeout,
-                    statusCode: nil,
-                    latencyMs: nil,
-                    drifts: [],
-                    detail: "Doctor wall-clock budget exhausted."
-                ))
+                items.append(makeDoctorItem(op.id, status: .timeout, detail: "Doctor wall-clock budget exhausted."))
                 continue
             }
-            items.append(evaluatePassiveDoctorOp(plugin: plugin, instance: instance, op: op))
+            let remainingMs = max(50, Int((deadlineNs - currentNs) / 1_000_000))
+            let opBudget = min(op.timeoutMs ?? 2000, remainingMs)
+            let item = evaluatePassiveDoctorOp(
+                plugin: plugin,
+                instance: instance,
+                op: op,
+                pinnedState: pinnedState,
+                timeoutMs: opBudget
+            )
+            if item.status == .timeout && DispatchTime.now().uptimeNanoseconds >= deadlineNs {
+                exhausted = true
+            }
+            items.append(item)
         }
         return PassiveDoctorReport(
             pluginId: plugin.manifest.id,
@@ -116,11 +122,55 @@ public struct CapabilityEngine: Sendable {
     }
 }
 
-private extension CapabilityEngine {
-    struct ParsedProjection {
-        let projected: [String: JSONValue]
-        let drifts: [ContractDrift]
-        let schema: [SchemaFieldSummary]
+extension CapabilityEngine {
+    func resolveAuthorizedOperation(
+        plugin: LoadedPlugin,
+        operationId: String,
+        policy: EffectPolicy
+    ) throws -> PluginOperationSpec {
+        guard let op = plugin.manifest.operation(id: operationId) else {
+            throw PiplyError(
+                code: .capabilityUnsupported,
+                message: "Plugin '\(plugin.manifest.id)' does not declare operation '\(operationId)'."
+            )
+        }
+        guard op.supported else {
+            let reason = op.unsupportedReason ?? "Operation '\(operationId)' is unsupported by this plugin."
+            throw PiplyError(code: .capabilityUnsupported, message: reason)
+        }
+        guard policy.permits(op.effectClass) else {
+            let msg = "Operation '\(operationId)' (\(op.effectClass.rawValue)) disallowed under \(policy.rawValue)."
+            throw PiplyError(code: .capabilityUnsupported, message: msg)
+        }
+        return op
+    }
+
+    func verifyPinnedContract(plugin: LoadedPlugin, pinnedState: RuntimePidState?) throws {
+        guard let pinned = pinnedState else { return }
+        guard pinned.manifestSHA256 == plugin.manifestSHA256 && pinned.pluginSource == plugin.source else {
+            throw PiplyError(
+                code: .requestConflict,
+                message: "Running generation \(pinned.generation) uses a different plugin manifest; restart required."
+            )
+        }
+    }
+
+    func resolveVerifiedIdentity(
+        op: PluginOperationSpec,
+        expectedIdentity: ProcessIdentity?,
+        pinnedState: RuntimePidState?
+    ) throws -> ProcessIdentity? {
+        guard op.effectClass == .mutation else { return expectedIdentity }
+        if let pinned = pinnedState, let pinnedIdent = pinned.identity {
+            if let expectedIdentity, !pinnedIdent.matchesStableIdentity(expectedIdentity) {
+                throw PiplyError(
+                    code: .identityUnverified,
+                    message: "Running generation identity drifted from expected identity."
+                )
+            }
+            return pinnedIdent
+        }
+        return expectedIdentity
     }
 
     func evaluateSupport(
@@ -128,10 +178,8 @@ private extension CapabilityEngine {
         instance: InstanceDefinition,
         hasVerifiedIdentity: Bool
     ) -> (Bool, String?) {
-        if !op.supported {
-            return (false, op.unsupportedReason)
-        }
-        if resolveEndpoint(ref: op.endpointRef, instance: instance) == nil {
+        if !op.supported { return (false, op.unsupportedReason) }
+        if resolveEndpoint(ref: op.endpointRef, instance: instance, pinnedState: nil) == nil {
             return (false, "Required endpoint is not configured.")
         }
         if op.effectClass == .mutation && !hasVerifiedIdentity {
@@ -140,13 +188,18 @@ private extension CapabilityEngine {
         return (true, nil)
     }
 
-    func resolveEndpoint(ref: String?, instance: InstanceDefinition) -> LocalEndpoint? {
+    func resolveEndpoint(
+        ref: String?,
+        instance: InstanceDefinition,
+        pinnedState: RuntimePidState?
+    ) -> LocalEndpoint? {
         guard let ref else { return nil }
         if ref == "metrics" {
-            return instance.metricsEndpoint.map { .loopbackTCP($0) }
+            let hp = pinnedState?.pinnedMetricsEndpoint ?? instance.metricsEndpoint
+            return hp.map { .loopbackTCP($0) }
         }
         if ref == "control" {
-            return instance.controlEndpoint
+            return pinnedState?.pinnedControlEndpoint ?? instance.controlEndpoint
         }
         return nil
     }
@@ -169,7 +222,11 @@ private extension CapabilityEngine {
         }
     }
 
-    func buildRequest(op: PluginOperationSpec, inputs: [String: String]) throws -> LocalHTTPRequest {
+    func buildRequest(
+        op: PluginOperationSpec,
+        inputs: [String: String],
+        timeoutOverrideMs: Int?
+    ) throws -> LocalHTTPRequest {
         var method = "GET"
         if let verb = op.method { method = verb }
         var path = "/"
@@ -182,12 +239,16 @@ private extension CapabilityEngine {
             }
         }
         let (body, headers) = try buildBody(binding: op.bodyBinding, inputs: inputs)
+        var effectiveTimeout = op.timeoutMs ?? 2000
+        if let timeoutOverrideMs {
+            effectiveTimeout = min(effectiveTimeout, max(50, timeoutOverrideMs))
+        }
         return LocalHTTPRequest(
             method: method,
             path: path,
             headers: headers,
             body: body,
-            timeoutMs: op.timeoutMs ?? 2000,
+            timeoutMs: effectiveTimeout,
             maxResponseBytes: op.maxResponseBytes ?? 262_144
         )
     }
@@ -203,8 +264,7 @@ private extension CapabilityEngine {
                 if binding.nonEmpty && value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     throw PiplyError(code: .invalidArgs, message: "Input '\(binding.inputKey)' must not be empty.")
                 }
-                let encoded = encodeQueryValue(value)
-                pairs.append("\(binding.queryName)=\(encoded)")
+                pairs.append("\(binding.queryName)=\(encodeQueryValue(value))")
             }
         }
         return pairs
@@ -223,8 +283,7 @@ private extension CapabilityEngine {
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(JSONValue.object(dict))
-        return (data, [("Content-Type", "application/json")])
+        return (try encoder.encode(JSONValue.object(dict)), [("Content-Type", "application/json")])
     }
 
     func encodeQueryValue(_ value: String) -> String {
@@ -233,189 +292,31 @@ private extension CapabilityEngine {
         return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? value
     }
 
-    func matchOutcome(statusCode: Int, op: PluginOperationSpec) -> OperationStatusOutcome? {
-        if let spec = op.acceptedStatuses?.first(where: { $0.code == statusCode }) {
-            return spec.outcome
-        }
-        return nil
-    }
-
-    func expectsJSON(statusCode: Int, op: PluginOperationSpec) -> Bool {
-        if let spec = op.acceptedStatuses?.first(where: { $0.code == statusCode }),
-           let overrideType = spec.contentType {
-            return overrideType.lowercased().contains("json")
-        }
-        guard let responseType = op.responseContentType else { return false }
-        return responseType.lowercased().contains("json")
-    }
-
-    func parseAndProject(data: Data, op: PluginOperationSpec, includeSafeSchema: Bool) -> ParsedProjection {
-        guard let tree = try? JSONDecoder().decode(JSONValue.self, from: data) else {
-            let drift = ContractDrift(
-                operationId: op.id,
-                fieldKey: nil,
-                kind: .invalidPayload,
-                detail: "Response body could not be parsed as JSON."
-            )
-            return ParsedProjection(projected: [:], drifts: [drift], schema: [])
-        }
-        var projected: [String: JSONValue] = [:]
-        var drifts: [ContractDrift] = []
-        var claimedRoots: Set<String> = []
-        for spec in op.projection ?? [] {
-            for candidate in spec.paths {
-                if let first = candidate.split(separator: ".").first {
-                    claimedRoots.insert(String(first))
-                }
-            }
-            extractField(spec: spec, from: tree, opId: op.id, into: &projected, drifts: &drifts)
-        }
-        let schema = includeSafeSchema ? buildSafeSchema(tree: tree, claimedRoots: claimedRoots) : []
-        return ParsedProjection(projected: projected, drifts: drifts, schema: schema)
-    }
-
-    func extractField(
-        spec: ProjectionFieldSpec,
-        from tree: JSONValue,
-        opId: String,
-        into projected: inout [String: JSONValue],
-        drifts: inout [ContractDrift]
-    ) {
-        for path in spec.paths {
-            guard let found = lookup(path: path, in: tree) else { continue }
-            if found == .null { continue }
-            if matchesType(value: found, expected: spec.valueType) {
-                projected[spec.key] = found
-                return
-            }
-            drifts.append(ContractDrift(
-                operationId: opId,
-                fieldKey: spec.key,
-                kind: .typeMismatch,
-                detail: "Field '\(path)' did not match expected type '\(spec.valueType.rawValue)'."
-            ))
-            return
-        }
-        if spec.required == true {
-            drifts.append(ContractDrift(
-                operationId: opId,
-                fieldKey: spec.key,
-                kind: .missingRequired,
-                detail: "Required field '\(spec.key)' missing from response."
-            ))
-        }
-    }
-
-    func lookup(path: String, in tree: JSONValue) -> JSONValue? {
-        tree.value(at: path.split(separator: ".").map(String.init))
-    }
-
-    func matchesType(value: JSONValue, expected: ProjectionValueType) -> Bool {
-        switch (expected, value) {
-        case (.string, .string), (.bool, .bool), (.array, .array), (.object, .object):
-            return true
-        case (.double, .double), (.double, .int), (.double, .uint):
-            return true
-        case (.int, .int), (.int, .uint):
-            return true
-        case (.uint64, .uint):
-            return true
-        case let (.uint64, .int(num)):
-            return num >= 0
-        case let (.stringArray, .array(items)):
-            return items.allSatisfy { if case .string = $0 { return true }; return false }
-        default:
-            return false
-        }
-    }
-
-    /// Emits ONLY safe top-level field path + JSON type metadata; never leaks values or nested dynamic map keys.
-    func buildSafeSchema(tree: JSONValue, claimedRoots: Set<String>) -> [SchemaFieldSummary] {
-        let report = tree.safeSchemaMetadata(approvedRootKeys: claimedRoots)
-        return report.fields
-            .filter { !$0.approved && isSafeSchemaKey($0.path) }
-            .map { SchemaFieldSummary(path: $0.path, valueType: $0.valueType) }
-    }
-
-    func isSafeSchemaKey(_ key: String) -> Bool {
-        guard !key.isEmpty && key.count <= 40 else { return false }
-        return key.unicodeScalars.allSatisfy { scalar in
-            (scalar.value >= 65 && scalar.value <= 90)
-                || (scalar.value >= 97 && scalar.value <= 122)
-                || (scalar.value >= 48 && scalar.value <= 57)
-                || scalar == "_" || scalar == "-"
-        }
-    }
-
-    func buildInvocationResult(
-        plugin: LoadedPlugin,
-        instance: InstanceDefinition,
-        op: PluginOperationSpec,
-        response: LocalHTTPResponse,
-        includeSafeSchema: Bool
-    ) -> CapabilityInvocationResult {
-        let outcome = matchOutcome(statusCode: response.statusCode, op: op)
-        var drifts: [ContractDrift] = []
-        var projected: [String: JSONValue] = [:]
-        var schema: [SchemaFieldSummary] = []
-
-        if outcome == nil {
-            drifts.append(ContractDrift(
-                operationId: op.id,
-                fieldKey: nil,
-                kind: .unexpectedStatus,
-                detail: "HTTP \(response.statusCode) is not in acceptedStatuses."
-            ))
-        } else if expectsJSON(statusCode: response.statusCode, op: op) {
-            let parsed = parseAndProject(data: response.body, op: op, includeSafeSchema: includeSafeSchema)
-            projected = parsed.projected
-            drifts.append(contentsOf: parsed.drifts)
-            schema = parsed.schema
-        }
-
-        let finalOutcome = outcome ?? .rejected
-        let reconciled = reconcileIfNeeded(plugin: plugin, instance: instance, op: op, outcome: finalOutcome)
-        return CapabilityInvocationResult(
-            operationId: op.id,
-            effectClass: op.effectClass,
-            outcome: finalOutcome,
-            statusCode: response.statusCode,
-            latencyMs: response.latencyMs,
-            projected: projected,
-            drifts: drifts,
-            schemaSummary: schema,
-            reconciled: reconciled
-        )
-    }
-
-    func reconcileIfNeeded(
-        plugin: LoadedPlugin,
-        instance: InstanceDefinition,
-        op: PluginOperationSpec,
-        outcome: OperationStatusOutcome
-    ) -> [String: JSONValue]? {
-        guard outcome == .applied || outcome == .pendingRestart,
-              let reconcileId = op.reconcileOperation else {
-            return nil
-        }
-        return try? invoke(
-            plugin: plugin,
-            instance: instance,
-            operationId: reconcileId,
-            policy: .passiveOnly
-        ).projected
+    func computeRemainingMs(budgetMs: Int?, elapsedNs: UInt64) -> Int? {
+        guard let budgetMs else { return nil }
+        let elapsedMs = Int(elapsedNs / 1_000_000)
+        return max(50, budgetMs - elapsedMs)
     }
 
     func evaluatePassiveDoctorOp(
         plugin: LoadedPlugin,
         instance: InstanceDefinition,
-        op: PluginOperationSpec
+        op: PluginOperationSpec,
+        pinnedState: RuntimePidState?,
+        timeoutMs: Int
     ) -> PassiveDoctorItem {
-        guard resolveEndpoint(ref: op.endpointRef, instance: instance) != nil else {
+        guard resolveEndpoint(ref: op.endpointRef, instance: instance, pinnedState: pinnedState) != nil else {
             return makeDoctorItem(op.id, status: .unavailable, detail: "Endpoint not configured.")
         }
         do {
-            let res = try invoke(plugin: plugin, instance: instance, operationId: op.id, policy: .passiveOnly)
+            let res = try invoke(
+                plugin: plugin,
+                instance: instance,
+                operationId: op.id,
+                policy: .passiveOnly,
+                pinnedState: pinnedState,
+                timeoutOverrideMs: timeoutMs
+            )
             if res.outcome == .unsupported {
                 return makeDoctorItem(op.id, status: .unsupported, res: res, detail: "Endpoint reported unsupported.")
             }

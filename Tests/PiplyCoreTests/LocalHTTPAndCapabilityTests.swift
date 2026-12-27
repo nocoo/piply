@@ -143,7 +143,8 @@ final class LocalHTTPAndCapabilityTests: XCTestCase {
         let plugin = try loadYamabikoPlugin()
         let metricsServer = try RoutingTCPHTTPServer { _ in
             let body = """
-            {"rtt_ms":42.5,"loss_pct":0.0,"btlbw_mbps":85.2,"secured":true,"hops":[{"name":"h1"}],\
+            {"rtt_ms":42.5,"loss_pct":0.0,"btlbw_mbps":85.2,"secured":true,\
+            "hops":[{"name":"h1","secretHopKey":"HOP-SECRET-999"}],\
             "secretBlob":{"dyn.host.internal":"top-secret-token-value"}}
             """
             return FakeHTTPResponse(statusCode: 200, contentType: "application/json", body: Data(body.utf8))
@@ -151,7 +152,8 @@ final class LocalHTTPAndCapabilityTests: XCTestCase {
         defer { metricsServer.close() }
         let controlServer = try RoutingTCPHTTPServer { reqLine in
             if reqLine.hasPrefix("GET /status ") {
-                let body = "{\"active\":\"us1\",\"version\":\"312.25\",\"exits\":[\"us1\",\"us2\"],\"stats\":{}}"
+                let body = "{\"active\":\"us1\",\"version\":\"312.25\",\"exits\":[\"us1\",\"us2\"],"
+                    + "\"stats\":{\"rtt_ms\":12.0,\"secretStat\":\"STAT-SECRET-888\"}}"
                 return FakeHTTPResponse(statusCode: 200, contentType: "application/json", body: Data(body.utf8))
             }
             return FakeHTTPResponse(statusCode: 404, contentType: "text/plain", body: Data("disabled".utf8))
@@ -165,8 +167,9 @@ final class LocalHTTPAndCapabilityTests: XCTestCase {
         )
         let engine = CapabilityEngine()
         let doctor = engine.runPassiveDoctor(plugin: plugin, instance: inst, budgetSec: 5.0)
-        XCTAssertEqual(doctor.results.count, 3)
-        XCTAssertEqual(controlServer.recordedPaths().sorted(), ["/flows", "/status"])
+        // flows.list has autoSweep: false (P2-07), so automatic doctor sweep runs only metrics + status.
+        XCTAssertEqual(doctor.results.count, 2)
+        XCTAssertEqual(controlServer.recordedPaths().sorted(), ["/status"])
 
         let caps = engine.availableCapabilities(plugin: plugin, instance: inst, hasVerifiedIdentity: false)
         XCTAssertTrue(caps.contains { $0.operationId == "flows.cutById" && !$0.supported })
@@ -187,7 +190,7 @@ final class LocalHTTPAndCapabilityTests: XCTestCase {
         )
         XCTAssertEqual(rawMetrics.projected["rttMs"], .double(42.5))
         let encoded = String(bytes: try JSONEncoder().encode(rawMetrics), encoding: .utf8) ?? ""
-        XCTAssertFalse(encoded.contains("top-secret-token-value"))
+        XCTAssertFalse(encoded.contains("top-secret-token-value") || encoded.contains("HOP-SECRET-999"))
         XCTAssertFalse(encoded.contains("dyn.host.internal"))
         XCTAssertTrue(rawMetrics.schemaSummary.contains { $0.path == "secretBlob" && $0.valueType == "object" })
     }

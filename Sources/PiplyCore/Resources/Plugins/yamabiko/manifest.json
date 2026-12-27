@@ -22,6 +22,7 @@
     "templateVariables": [
       { "name": "socks_host", "type": "host", "escape": "tomlString", "required": false, "defaultValue": "127.0.0.1" },
       { "name": "socks_port", "type": "port", "escape": "none", "required": true },
+      { "name": "socks_addr", "type": "hostPort", "escape": "tomlString", "required": false, "defaultValue": "127.0.0.1:10808" },
       { "name": "metrics_addr", "type": "hostPort", "escape": "tomlString", "required": false, "defaultValue": "" },
       { "name": "control_addr", "type": "string", "escape": "tomlString", "required": false, "defaultValue": "" }
     ],
@@ -94,7 +95,17 @@
         { "key": "bytesUp", "paths": ["bytes_up"], "valueType": "uint64", "unit": "bytes", "required": false },
         { "key": "bytesDown", "paths": ["bytes_down"], "valueType": "uint64", "unit": "bytes", "required": false },
         { "key": "secured", "paths": ["secured"], "valueType": "bool", "required": false },
-        { "key": "hops", "paths": ["hops"], "valueType": "array", "required": false }
+        {
+          "key": "hops",
+          "paths": ["hops"],
+          "valueType": "array",
+          "required": false,
+          "itemProjection": [
+            { "key": "name", "paths": ["name"], "valueType": "string", "required": false },
+            { "key": "rttMs", "paths": ["rtt_ms"], "valueType": "double", "unit": "ms", "required": false },
+            { "key": "lossPct", "paths": ["loss_pct"], "valueType": "double", "unit": "%", "required": false }
+          ]
+        }
       ]
     },
     {
@@ -113,7 +124,19 @@
         { "key": "activeExit", "paths": ["active"], "valueType": "string", "required": false },
         { "key": "version", "paths": ["version"], "valueType": "string", "required": false },
         { "key": "exits", "paths": ["exits"], "valueType": "stringArray", "required": false },
-        { "key": "stats", "paths": ["stats"], "valueType": "object", "required": false }
+        {
+          "key": "stats",
+          "paths": ["stats"],
+          "valueType": "object",
+          "required": false,
+          "objectProjection": [
+            { "key": "rttMs", "paths": ["rtt_ms"], "valueType": "double", "unit": "ms", "required": false },
+            { "key": "lossPct", "paths": ["loss_pct"], "valueType": "double", "unit": "%", "required": false },
+            { "key": "bytesUp", "paths": ["bytes_up"], "valueType": "uint64", "unit": "bytes", "required": false },
+            { "key": "bytesDown", "paths": ["bytes_down"], "valueType": "uint64", "unit": "bytes", "required": false },
+            { "key": "activeFlows", "paths": ["active_flows"], "valueType": "int", "required": false }
+          ]
+        }
       ]
     },
     {
@@ -132,7 +155,17 @@
       "timeoutMs": 8000,
       "maxResponseBytes": 524288,
       "projection": [
-        { "key": "nodes", "paths": ["nodes", "exits"], "valueType": "array", "required": false }
+        {
+          "key": "nodes",
+          "paths": ["nodes", "exits"],
+          "valueType": "array",
+          "required": false,
+          "itemProjection": [
+            { "key": "name", "paths": ["name", "exit"], "valueType": "string", "required": false },
+            { "key": "rttMs", "paths": ["rtt_ms"], "valueType": "double", "unit": "ms", "required": false },
+            { "key": "reachable", "paths": ["reachable", "ok"], "valueType": "bool", "required": false }
+          ]
+        }
       ]
     },
     {
@@ -166,6 +199,7 @@
       "endpointRef": "control",
       "effectClass": "passiveRead",
       "supported": true,
+      "autoSweep": false,
       "method": "GET",
       "pathTemplate": "/flows",
       "bodyBinding": { "mode": "none" },
@@ -177,7 +211,21 @@
       "timeoutMs": 2000,
       "maxResponseBytes": 524288,
       "projection": [
-        { "key": "flows", "paths": ["flows"], "valueType": "array", "required": true }
+        {
+          "key": "flows",
+          "paths": ["flows"],
+          "valueType": "array",
+          "required": true,
+          "itemProjection": [
+            { "key": "id", "paths": ["id"], "valueType": "opaqueId", "required": false },
+            { "key": "name", "paths": ["name", "host", "target"], "valueType": "string", "required": false },
+            { "key": "proto", "paths": ["proto", "protocol"], "valueType": "string", "required": false },
+            { "key": "state", "paths": ["state"], "valueType": "string", "required": false },
+            { "key": "exit", "paths": ["exit"], "valueType": "string", "required": false },
+            { "key": "bytesUp", "paths": ["bytes_up"], "valueType": "uint64", "unit": "bytes", "required": false },
+            { "key": "bytesDown", "paths": ["bytes_down"], "valueType": "uint64", "unit": "bytes", "required": false }
+          ]
+        }
       ]
     },
     {

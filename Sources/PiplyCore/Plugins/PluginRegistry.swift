@@ -1,7 +1,20 @@
 import CryptoKit
 import Foundation
 
+public struct PluginDiscoveryDiagnostic: Sendable, Codable, Equatable {
+    public let pluginDirectory: String
+    public let error: String
+}
+
+public struct PluginDiscoveryResult: Sendable, Equatable {
+    public let plugins: [LoadedPlugin]
+    public let diagnostics: [PluginDiscoveryDiagnostic]
+}
+
 public struct PluginRegistry: Sendable {
+    private static let allowedConfigModes: Set<String> = ["externalConfig", "template", "none"]
+    private static let allowedBodyModes: Set<String> = ["none", "jsonObject"]
+
     public let paths: ConfigPaths
     private let allowUserDiscoveryInTest: Bool
     private let env: [String: String]
@@ -16,27 +29,58 @@ public struct PluginRegistry: Sendable {
         self.env = env
     }
 
-    public func discoverAll() throws -> [LoadedPlugin] {
+    public func discoverWithDiagnostics() throws -> PluginDiscoveryResult {
         let builtInDir = try PluginResourceResolver.resolveBuiltInPluginsDirectory(env: env)
         let trustFile = (try? TrustStore(paths: paths).load()) ?? TrustRegistryFile()
         var byId: [String: LoadedPlugin] = [:]
+        var diagnostics: [PluginDiscoveryDiagnostic] = []
 
-        for plugin in try scanDirectory(builtInDir, source: .builtIn, trust: trustFile) {
+        for plugin in try scanDirectory(builtInDir, source: .builtIn, trust: trustFile, diagnostics: nil) {
             byId[plugin.manifest.id] = plugin
         }
 
         let scanUser = !paths.isTestMode || allowUserDiscoveryInTest
         if scanUser && FileManager.default.fileExists(atPath: paths.pluginsDirectoryURL.path) {
-            for plugin in try scanDirectory(paths.pluginsDirectoryURL, source: .user, trust: trustFile) {
+            let userPlugins = try scanDirectory(
+                paths.pluginsDirectoryURL,
+                source: .user,
+                trust: trustFile,
+                diagnostics: &diagnostics
+            )
+            for plugin in userPlugins {
                 byId[plugin.manifest.id] = plugin
             }
         }
+        return PluginDiscoveryResult(
+            plugins: byId.values.sorted { $0.manifest.id < $1.manifest.id },
+            diagnostics: diagnostics
+        )
+    }
 
-        return byId.values.sorted { $0.manifest.id < $1.manifest.id }
+    public func discoverAll() throws -> [LoadedPlugin] {
+        try discoverWithDiagnostics().plugins
     }
 
     public func loadPlugin(id: String) throws -> LoadedPlugin {
         try InstanceDefinition.validateIdentifier(id, label: "plugin id")
+        let scanUser = !paths.isTestMode || allowUserDiscoveryInTest
+        if scanUser {
+            let userManifest = paths.pluginsDirectoryURL
+                .appendingPathComponent(id, isDirectory: true)
+                .appendingPathComponent("manifest.json")
+            if FileManager.default.fileExists(atPath: userManifest.path) {
+                let data = try Data(contentsOf: userManifest)
+                let manifest = try decodeAndValidate(data: data, pluginDir: userManifest.deletingLastPathComponent())
+                let trustFile = (try? TrustStore(paths: paths).load()) ?? TrustRegistryFile()
+                return buildLoadedPlugin(
+                    manifest: manifest,
+                    data: data,
+                    manifestURL: userManifest,
+                    source: .user,
+                    trust: trustFile
+                )
+            }
+        }
         let all = try discoverAll()
         guard let found = all.first(where: { $0.manifest.id == id }) else {
             throw PiplyError(code: .notFound, message: "Plugin '\(id)' not found.")
@@ -46,8 +90,7 @@ public struct PluginRegistry: Sendable {
 
     public func validateManifestFile(at url: URL) throws -> PluginManifest {
         let data = try Data(contentsOf: url)
-        let manifest = try decodeAndValidate(data: data, pluginDir: url.deletingLastPathComponent())
-        return manifest
+        return try decodeAndValidate(data: data, pluginDir: url.deletingLastPathComponent())
     }
 
     public func trustUserPlugin(id: String, resolvedExecutable: String) throws {
@@ -65,9 +108,7 @@ public struct PluginRegistry: Sendable {
     }
 
     public func requireTrustedForExecution(plugin: LoadedPlugin, executablePath: String) throws {
-        if plugin.source == .builtIn {
-            return
-        }
+        if plugin.source == .builtIn { return }
         guard plugin.isTrusted, plugin.trustedExecutable == executablePath else {
             throw PiplyError(
                 code: .untrustedPlugin,
@@ -88,7 +129,6 @@ public struct PluginRegistry: Sendable {
             }
             return URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath().path
         }
-
         let spec = plugin.manifest.binary
         if spec.executable.hasPrefix("/") {
             guard FileManager.default.isExecutableFile(atPath: spec.executable) else {
@@ -96,11 +136,9 @@ public struct PluginRegistry: Sendable {
             }
             return URL(fileURLWithPath: spec.executable).standardizedFileURL.resolvingSymlinksInPath().path
         }
-
         if let resolved = resolveFromSearchPaths(spec: spec, pluginDir: plugin.directoryURL) {
             return resolved
         }
-
         let pathStr = searchEnvPath ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
         for dir in pathStr.split(separator: ":").map(String.init) where !dir.isEmpty {
             let candidate = "\(dir)/\(spec.executable)"
@@ -113,8 +151,10 @@ public struct PluginRegistry: Sendable {
             message: "Executable '\(spec.executable)' for plugin '\(plugin.manifest.id)' not found."
         )
     }
+}
 
-    private func resolveFromSearchPaths(spec: PluginBinarySpec, pluginDir: URL) -> String? {
+private extension PluginRegistry {
+    func resolveFromSearchPaths(spec: PluginBinarySpec, pluginDir: URL) -> String? {
         for raw in spec.searchPaths ?? [] {
             let candidate: String
             if raw.hasPrefix("/") || raw.hasPrefix("~") {
@@ -133,10 +173,11 @@ public struct PluginRegistry: Sendable {
         return nil
     }
 
-    private func scanDirectory(
+    func scanDirectory(
         _ baseDir: URL,
         source: PluginSourceKind,
-        trust: TrustRegistryFile
+        trust: TrustRegistryFile,
+        diagnostics: UnsafeMutablePointer<[PluginDiscoveryDiagnostic]>?
     ) throws -> [LoadedPlugin] {
         let entries = try FileManager.default.contentsOfDirectory(
             at: baseDir,
@@ -149,25 +190,53 @@ public struct PluginRegistry: Sendable {
             guard values.isDirectory == true else { continue }
             let manifestURL = entry.appendingPathComponent("manifest.json")
             guard FileManager.default.fileExists(atPath: manifestURL.path) else { continue }
-            let data = try Data(contentsOf: manifestURL)
-            let manifest = try decodeAndValidate(data: data, pluginDir: entry)
-            let digest = sha256Hex(data)
-            let trustEntry = trust.entries[manifest.id]
-            let trusted = source == .builtIn || trustEntry?.manifestSHA256 == digest
-            results.append(LoadedPlugin(
-                manifest: manifest,
-                source: source,
-                directoryURL: entry.standardizedFileURL,
-                manifestURL: manifestURL.standardizedFileURL,
-                manifestSHA256: digest,
-                isTrusted: trusted,
-                trustedExecutable: source == .builtIn ? nil : trustEntry?.resolvedExecutable
-            ))
+            do {
+                let data = try Data(contentsOf: manifestURL)
+                let manifest = try decodeAndValidate(data: data, pluginDir: entry)
+                results.append(buildLoadedPlugin(
+                    manifest: manifest,
+                    data: data,
+                    manifestURL: manifestURL,
+                    source: source,
+                    trust: trust
+                ))
+            } catch {
+                if source == .user, let diagnostics {
+                    diagnostics.pointee.append(PluginDiscoveryDiagnostic(
+                        pluginDirectory: entry.lastPathComponent,
+                        error: "\(error)"
+                    ))
+                    continue
+                }
+                throw error
+            }
         }
         return results
     }
 
-    private func decodeAndValidate(data: Data, pluginDir: URL) throws -> PluginManifest {
+    func buildLoadedPlugin(
+        manifest: PluginManifest,
+        data: Data,
+        manifestURL: URL,
+        source: PluginSourceKind,
+        trust: TrustRegistryFile
+    ) -> LoadedPlugin {
+        let dir = manifestURL.deletingLastPathComponent()
+        let digest = sha256Hex(data)
+        let trustEntry = trust.entries[manifest.id]
+        let trusted = source == .builtIn || trustEntry?.manifestSHA256 == digest
+        return LoadedPlugin(
+            manifest: manifest,
+            source: source,
+            directoryURL: dir.standardizedFileURL,
+            manifestURL: manifestURL.standardizedFileURL,
+            manifestSHA256: digest,
+            isTrusted: trusted,
+            trustedExecutable: source == .builtIn ? nil : trustEntry?.resolvedExecutable
+        )
+    }
+
+    func decodeAndValidate(data: Data, pluginDir: URL) throws -> PluginManifest {
         struct VersionProbe: Decodable { let schemaVersion: Int }
         if let probe = try? JSONDecoder().decode(VersionProbe.self, from: data),
            probe.schemaVersion > PluginManifest.supportedSchemaVersion {
@@ -180,16 +249,13 @@ public struct PluginRegistry: Sendable {
         do {
             manifest = try JSONDecoder().decode(PluginManifest.self, from: data)
         } catch {
-            throw PiplyError(
-                code: .invalidArgs,
-                message: "Invalid plugin manifest JSON: \(error.localizedDescription)"
-            )
+            throw PiplyError(code: .invalidArgs, message: "Invalid plugin manifest JSON.")
         }
         try validateManifestSemantics(manifest, pluginDir: pluginDir)
         return manifest
     }
 
-    private func validateManifestSemantics(_ manifest: PluginManifest, pluginDir: URL) throws {
+    func validateManifestSemantics(_ manifest: PluginManifest, pluginDir: URL) throws {
         guard manifest.schemaVersion == PluginManifest.supportedSchemaVersion else {
             throw PiplyError(code: .unsupportedSchemaVersion, message: "Unsupported manifest schemaVersion.")
         }
@@ -197,35 +263,104 @@ public struct PluginRegistry: Sendable {
         guard !manifest.binary.executable.isEmpty, !manifest.runtime.configModes.isEmpty else {
             throw PiplyError(code: .invalidArgs, message: "Plugin '\(manifest.id)' has empty executable/configModes.")
         }
+        for mode in manifest.runtime.configModes where !Self.allowedConfigModes.contains(mode) {
+            throw PiplyError(code: .invalidArgs, message: "Plugin '\(manifest.id)' has invalid configMode '\(mode)'.")
+        }
         if let templateFile = manifest.runtime.templateFile {
             let target = pluginDir.appendingPathComponent(templateFile)
             _ = try FileSecurity.validateContainedPath(target, inside: pluginDir)
         }
+        try validateRuntimeLimitsAndPatterns(manifest)
         try validateOperations(manifest)
     }
 
-    private func validateOperations(_ manifest: PluginManifest) throws {
-        let endpointKeys = Set((manifest.endpoints ?? [:]).keys)
-        for operation in manifest.operations ?? [] where operation.supported {
-            if let ref = operation.endpointRef {
-                guard endpointKeys.contains(ref) else {
+    func validateRuntimeLimitsAndPatterns(_ manifest: PluginManifest) throws {
+        if let vars = manifest.runtime.templateVariables {
+            var seen: Set<String> = []
+            for variable in vars {
+                guard seen.insert(variable.name).inserted else {
                     throw PiplyError(
                         code: .invalidArgs,
-                        message: "Operation '\(operation.id)' references unknown endpoint '\(ref)'."
+                        message: "Plugin '\(manifest.id)' declares duplicate templateVariable '\(variable.name)'."
                     )
                 }
             }
-            guard let method = operation.method, method == "GET" || method == "POST",
-                  let path = operation.pathTemplate, path.hasPrefix("/") else {
+        }
+        if let retained = manifest.runtime.logSink.maxRetainedBytes, retained < 1024 {
+            throw PiplyError(code: .invalidArgs, message: "logSink.maxRetainedBytes must be >= 1024.")
+        }
+        if let timeout = manifest.health.readinessTimeoutSec, timeout <= 0 {
+            throw PiplyError(code: .invalidArgs, message: "health.readinessTimeoutSec must be > 0.")
+        }
+        for pat in manifest.runtime.logRedactPatterns ?? [] {
+            try validateRegex(pat, label: "logRedactPatterns")
+        }
+        for pat in manifest.runtime.nonRetryableLogPatterns ?? [] {
+            try validateRegex(pat, label: "nonRetryableLogPatterns")
+        }
+        for sig in manifest.health.logSignals ?? [] {
+            try validateRegex(sig.pattern, label: "health.logSignals")
+        }
+    }
+
+    func validateRegex(_ pattern: String, label: String) throws {
+        do {
+            _ = try NSRegularExpression(pattern: pattern)
+        } catch {
+            throw PiplyError(code: .invalidArgs, message: "Invalid regex in \(label).")
+        }
+    }
+
+    func validateOperations(_ manifest: PluginManifest) throws {
+        let ops = manifest.operations ?? []
+        var opById: [String: PluginOperationSpec] = [:]
+        for op in ops {
+            guard opById[op.id] == nil else {
+                throw PiplyError(code: .invalidArgs, message: "Duplicate operation id '\(op.id)'.")
+            }
+            opById[op.id] = op
+        }
+        let endpointKeys = Set((manifest.endpoints ?? [:]).keys)
+        for op in ops where op.supported {
+            try validateSupportedOperation(op, endpointKeys: endpointKeys, opById: opById)
+        }
+    }
+
+    func validateSupportedOperation(
+        _ op: PluginOperationSpec,
+        endpointKeys: Set<String>,
+        opById: [String: PluginOperationSpec]
+    ) throws {
+        if let ref = op.endpointRef, !endpointKeys.contains(ref) {
+            throw PiplyError(code: .invalidArgs, message: "Operation '\(op.id)' references unknown endpoint '\(ref)'.")
+        }
+        guard let method = op.method, method == "GET" || method == "POST",
+              let path = op.pathTemplate, path.hasPrefix("/") else {
+            throw PiplyError(code: .invalidArgs, message: "Operation '\(op.id)' requires valid method/pathTemplate.")
+        }
+        if let binding = op.bodyBinding, !Self.allowedBodyModes.contains(binding.mode) {
+            throw PiplyError(code: .invalidArgs, message: "Operation '\(op.id)' has invalid bodyBinding mode.")
+        }
+        if let timeout = op.timeoutMs, timeout <= 0 {
+            throw PiplyError(code: .invalidArgs, message: "Operation '\(op.id)' timeoutMs must be > 0.")
+        }
+        if let cap = op.maxResponseBytes, cap <= 0 {
+            throw PiplyError(code: .invalidArgs, message: "Operation '\(op.id)' maxResponseBytes must be > 0.")
+        }
+        if let recId = op.reconcileOperation {
+            guard recId != op.id,
+                  let target = opById[recId],
+                  target.supported,
+                  target.effectClass == .passiveRead else {
                 throw PiplyError(
                     code: .invalidArgs,
-                    message: "Supported operation '\(operation.id)' requires valid method and pathTemplate."
+                    message: "Operation '\(op.id)' reconcileOperation '\(recId)' must target a passiveRead op."
                 )
             }
         }
     }
 
-    private func sha256Hex(_ data: Data) -> String {
+    func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 }

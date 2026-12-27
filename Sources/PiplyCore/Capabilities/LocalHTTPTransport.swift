@@ -45,10 +45,19 @@ public struct LocalHTTPResponse: Sendable, Equatable {
     public var contentType: String? {
         headers["content-type"]
     }
+
+    public var normalizedContentType: String? {
+        guard let raw = headers["content-type"] else { return nil }
+        return raw.split(separator: ";", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+    }
 }
 
 public struct LocalHTTPTransport: Sendable {
     private static let maxHeaderBytes = 32_768
+    private static let maxTrailerBytes = 8_192
+    private static let readScratchBytes = 8_192
     private static let crlf2 = Data([0x0D, 0x0A, 0x0D, 0x0A])
     private static let crlf = Data([0x0D, 0x0A])
 
@@ -59,8 +68,8 @@ public struct LocalHTTPTransport: Sendable {
         endpoint: LocalEndpoint,
         preWriteVerifier: ((Int32) throws -> Void)? = nil
     ) throws -> LocalHTTPResponse {
-        let start = Date()
-        let deadline = start.addingTimeInterval(Double(max(50, request.timeoutMs)) / 1000.0)
+        let startMono = DispatchTime.now().uptimeNanoseconds
+        let deadline = Date().addingTimeInterval(Double(max(50, request.timeoutMs)) / 1000.0)
         let (fd, hostHeader) = try connect(endpoint: endpoint, deadline: deadline)
         defer { Darwin.close(fd) }
 
@@ -80,8 +89,9 @@ public struct LocalHTTPTransport: Sendable {
             maxBytes: request.maxResponseBytes,
             deadline: deadline
         )
-        let elapsed = (Date().timeIntervalSince(start) * 1000.0).rounded()
-        return LocalHTTPResponse(statusCode: statusCode, headers: headers, body: body, latencyMs: elapsed)
+        let elapsedNs = DispatchTime.now().uptimeNanoseconds &- startMono
+        let elapsedMs = (Double(elapsedNs) / 1_000_000.0).rounded()
+        return LocalHTTPResponse(statusCode: statusCode, headers: headers, body: body, latencyMs: elapsedMs)
     }
 }
 
@@ -90,10 +100,7 @@ private extension LocalHTTPTransport {
         switch endpoint {
         case let .loopbackTCP(hostPort):
             guard hostPort.isLoopback else {
-                throw PiplyError(
-                    code: .forbiddenBind,
-                    message: "Refusing non-loopback HTTP endpoint '\(hostPort.displayString)'."
-                )
+                throw PiplyError(code: .forbiddenBind, message: "Refusing non-loopback HTTP endpoint.")
             }
             let fd = try SocketIO.connectTCP(endpoint: hostPort, deadline: deadline)
             return (fd, hostPort.displayString)
@@ -125,8 +132,13 @@ private extension LocalHTTPTransport {
 
     func readHeaderBlock(fd: Int32, deadline: Date) throws -> (Data, Data) {
         var buffer = Data()
+        var scanOffset = 0
         while true {
-            if let range = buffer.range(of: Self.crlf2) {
+            let searchStart = max(0, scanOffset - 3)
+            if let range = buffer.range(of: Self.crlf2, in: searchStart..<buffer.count) {
+                guard range.lowerBound <= Self.maxHeaderBytes else {
+                    throw PiplyError(code: .runtimeError, message: "HTTP response headers exceeded 32 KiB limit.")
+                }
                 let headerPart = Data(buffer[..<range.lowerBound])
                 let remainder = Data(buffer[range.upperBound...])
                 return (headerPart, remainder)
@@ -134,7 +146,8 @@ private extension LocalHTTPTransport {
             if buffer.count > Self.maxHeaderBytes {
                 throw PiplyError(code: .runtimeError, message: "HTTP response headers exceeded 32 KiB limit.")
             }
-            let chunk = try SocketIO.readAvailable(fd: fd, maxBytes: 4096, deadline: deadline)
+            scanOffset = buffer.count
+            let chunk = try SocketIO.readAvailable(fd: fd, maxBytes: Self.readScratchBytes, deadline: deadline)
             if chunk.isEmpty {
                 throw PiplyError(code: .runtimeError, message: "Unexpected EOF before HTTP headers completed.")
             }
@@ -152,17 +165,29 @@ private extension LocalHTTPTransport {
         }
         let parts = statusLine.split(separator: " ", maxSplits: 2)
         guard parts.count >= 2,
-              parts[0].hasPrefix("HTTP/1."),
+              parts[0] == "HTTP/1.1" || parts[0] == "HTTP/1.0",
               let statusCode = Int(parts[1]),
               (100...599).contains(statusCode) else {
-            throw PiplyError(code: .runtimeError, message: "Malformed HTTP status line: '\(statusLine)'.")
+            throw PiplyError(code: .runtimeError, message: "Malformed HTTP status line.")
         }
         var headers: [String: String] = [:]
         for line in lines.dropFirst() where !line.isEmpty {
-            guard let colon = line.firstIndex(of: ":") else { continue }
+            guard let colon = line.firstIndex(of: ":") else {
+                throw PiplyError(code: .runtimeError, message: "Malformed HTTP header line.")
+            }
             let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            guard !key.isEmpty, !key.contains(" "), !key.contains("\t") else {
+                throw PiplyError(code: .runtimeError, message: "Malformed HTTP header field name.")
+            }
             let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-            headers[key] = val
+            if key == "content-length", let prev = headers[key], prev != val {
+                throw PiplyError(code: .runtimeError, message: "Conflicting duplicate Content-Length headers.")
+            }
+            if key == "transfer-encoding", let prev = headers[key] {
+                headers[key] = "\(prev), \(val)"
+            } else {
+                headers[key] = val
+            }
         }
         return (statusCode, headers)
     }
@@ -174,18 +199,26 @@ private extension LocalHTTPTransport {
         maxBytes: Int,
         deadline: Date
     ) throws -> Data {
-        if let te = headers["transfer-encoding"], te.lowercased().contains("chunked") {
+        if let te = headers["transfer-encoding"] {
+            if headers["content-length"] != nil {
+                throw PiplyError(
+                    code: .runtimeError,
+                    message: "Ambiguous HTTP framing: both Transfer-Encoding and Content-Length present."
+                )
+            }
+            let codings = te.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            guard codings.last == "chunked" else {
+                throw PiplyError(code: .runtimeError, message: "Unsupported HTTP Transfer-Encoding.")
+            }
             return try readChunkedBody(fd: fd, initial: initialRemainder, maxBytes: maxBytes, deadline: deadline)
         }
         if let lenStr = headers["content-length"] {
-            guard let expected = Int(lenStr), expected >= 0 else {
-                throw PiplyError(code: .runtimeError, message: "Invalid Content-Length header '\(lenStr)'.")
+            guard lenStr.allSatisfy(\.isASCII), lenStr.allSatisfy(\.isNumber),
+                  let expected = Int(lenStr), expected >= 0 else {
+                throw PiplyError(code: .runtimeError, message: "Invalid HTTP Content-Length header.")
             }
             guard expected <= maxBytes else {
-                throw PiplyError(
-                    code: .runtimeError,
-                    message: "HTTP response length \(expected) exceeds cap \(maxBytes)."
-                )
+                throw PiplyError(code: .runtimeError, message: "HTTP response length exceeds configured cap.")
             }
             return try readExactLengthBody(fd: fd, initial: initialRemainder, expected: expected, deadline: deadline)
         }
@@ -195,7 +228,7 @@ private extension LocalHTTPTransport {
     func readExactLengthBody(fd: Int32, initial: Data, expected: Int, deadline: Date) throws -> Data {
         var buffer = initial
         while buffer.count < expected {
-            let need = min(8192, expected - buffer.count)
+            let need = min(Self.readScratchBytes, expected - buffer.count)
             let chunk = try SocketIO.readAvailable(fd: fd, maxBytes: need, deadline: deadline)
             if chunk.isEmpty {
                 throw PiplyError(code: .runtimeError, message: "Premature EOF reading HTTP body.")
@@ -208,13 +241,14 @@ private extension LocalHTTPTransport {
     func readEOFBody(fd: Int32, initial: Data, maxBytes: Int, deadline: Date) throws -> Data {
         var buffer = initial
         guard buffer.count <= maxBytes else {
-            throw PiplyError(code: .runtimeError, message: "HTTP response body exceeded cap \(maxBytes).")
+            throw PiplyError(code: .runtimeError, message: "HTTP response body exceeded cap.")
         }
         while true {
-            let chunk = try SocketIO.readAvailable(fd: fd, maxBytes: 8192, deadline: deadline)
+            let chunk = try SocketIO.readAvailable(fd: fd, maxBytes: Self.readScratchBytes, deadline: deadline)
             if chunk.isEmpty { return buffer }
-            if buffer.count + chunk.count > maxBytes {
-                throw PiplyError(code: .runtimeError, message: "HTTP response body exceeded cap \(maxBytes).")
+            let (nextCount, overflow) = buffer.count.addingReportingOverflow(chunk.count)
+            if overflow || nextCount > maxBytes {
+                throw PiplyError(code: .runtimeError, message: "HTTP response body exceeded cap.")
             }
             buffer.append(chunk)
         }
@@ -226,15 +260,19 @@ private extension LocalHTTPTransport {
         while true {
             let sizeLine = try readLine(fd: fd, buffer: &raw, deadline: deadline)
             let sizeToken = sizeLine.split(separator: ";", maxSplits: 1).first.map(String.init) ?? ""
-            guard let chunkSize = Int(sizeToken.trimmingCharacters(in: .whitespaces), radix: 16),
+            let cleanToken = sizeToken.trimmingCharacters(in: .whitespaces)
+            guard !cleanToken.isEmpty,
+                  let chunkSize = Int(cleanToken, radix: 16),
                   chunkSize >= 0 else {
-                throw PiplyError(code: .runtimeError, message: "Malformed HTTP chunk size '\(sizeLine)'.")
+                throw PiplyError(code: .runtimeError, message: "Malformed HTTP chunk size.")
             }
             if chunkSize == 0 {
+                try consumeChunkTrailers(fd: fd, buffer: &raw, deadline: deadline)
                 return decoded
             }
-            guard decoded.count + chunkSize <= maxBytes else {
-                throw PiplyError(code: .runtimeError, message: "Chunked HTTP body exceeded cap \(maxBytes).")
+            let (nextCount, overflow) = decoded.count.addingReportingOverflow(chunkSize)
+            guard !overflow && nextCount <= maxBytes else {
+                throw PiplyError(code: .runtimeError, message: "Chunked HTTP body exceeded cap.")
             }
             try ensureBuffered(fd: fd, buffer: &raw, minimum: chunkSize + 2, deadline: deadline)
             decoded.append(raw.prefix(chunkSize))
@@ -246,20 +284,35 @@ private extension LocalHTTPTransport {
         }
     }
 
+    func consumeChunkTrailers(fd: Int32, buffer: inout Data, deadline: Date) throws {
+        var totalTrailerBytes = 0
+        while true {
+            let line = try readLine(fd: fd, buffer: &buffer, deadline: deadline)
+            if line.isEmpty { return }
+            totalTrailerBytes += line.utf8.count + 2
+            if totalTrailerBytes > Self.maxTrailerBytes {
+                throw PiplyError(code: .runtimeError, message: "HTTP chunk trailers exceeded cap.")
+            }
+        }
+    }
+
     func readLine(fd: Int32, buffer: inout Data, deadline: Date) throws -> String {
         while true {
             if let range = buffer.range(of: Self.crlf) {
+                guard range.lowerBound <= 4096 else {
+                    throw PiplyError(code: .runtimeError, message: "HTTP chunk header line too long.")
+                }
                 let lineData = Data(buffer[..<range.lowerBound])
                 buffer.removeSubrange(..<range.upperBound)
                 guard let line = String(bytes: lineData, encoding: .utf8) else {
-                    throw PiplyError(code: .runtimeError, message: "Non-UTF8 chunk header.")
+                    throw PiplyError(code: .runtimeError, message: "Non-UTF8 HTTP chunk header.")
                 }
                 return line
             }
             if buffer.count > 4096 {
-                throw PiplyError(code: .runtimeError, message: "Chunk header line too long.")
+                throw PiplyError(code: .runtimeError, message: "HTTP chunk header line too long.")
             }
-            let more = try SocketIO.readAvailable(fd: fd, maxBytes: 4096, deadline: deadline)
+            let more = try SocketIO.readAvailable(fd: fd, maxBytes: Self.readScratchBytes, deadline: deadline)
             if more.isEmpty {
                 throw PiplyError(code: .runtimeError, message: "Unexpected EOF inside chunked stream.")
             }
@@ -269,8 +322,9 @@ private extension LocalHTTPTransport {
 
     func ensureBuffered(fd: Int32, buffer: inout Data, minimum: Int, deadline: Date) throws {
         while buffer.count < minimum {
-            let chunkCap = max(4096, minimum - buffer.count)
-            let more = try SocketIO.readAvailable(fd: fd, maxBytes: chunkCap, deadline: deadline)
+            let remaining = minimum - buffer.count
+            let readCap = min(Self.readScratchBytes, remaining)
+            let more = try SocketIO.readAvailable(fd: fd, maxBytes: readCap, deadline: deadline)
             if more.isEmpty {
                 throw PiplyError(code: .runtimeError, message: "Unexpected EOF inside HTTP chunk payload.")
             }

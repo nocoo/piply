@@ -178,6 +178,7 @@ public struct AcceptedStatusSpec: Sendable, Codable, Equatable {
 
 public enum ProjectionValueType: String, Sendable, Codable, Equatable {
     case string
+    case opaqueId
     case double
     case int
     case uint64
@@ -193,6 +194,26 @@ public struct ProjectionFieldSpec: Sendable, Codable, Equatable {
     public let valueType: ProjectionValueType
     public let unit: String?
     public let required: Bool?
+    public let itemProjection: [ProjectionFieldSpec]?
+    public let objectProjection: [ProjectionFieldSpec]?
+
+    public init(
+        key: String,
+        paths: [String],
+        valueType: ProjectionValueType,
+        unit: String? = nil,
+        required: Bool? = nil,
+        itemProjection: [ProjectionFieldSpec]? = nil,
+        objectProjection: [ProjectionFieldSpec]? = nil
+    ) {
+        self.key = key
+        self.paths = paths
+        self.valueType = valueType
+        self.unit = unit
+        self.required = required
+        self.itemProjection = itemProjection
+        self.objectProjection = objectProjection
+    }
 }
 
 public struct PluginOperationSpec: Sendable, Codable, Equatable {
@@ -200,6 +221,7 @@ public struct PluginOperationSpec: Sendable, Codable, Equatable {
     public let endpointRef: String?
     public let effectClass: EffectClass
     public let supported: Bool
+    public let autoSweep: Bool?
     public let unsupportedReason: String?
     public let method: String?
     public let pathTemplate: String?
@@ -234,8 +256,14 @@ public struct PluginManifest: Sendable, Codable, Equatable {
         operations?.first { $0.id == id }
     }
 
-    public func passiveReadOperations() -> [PluginOperationSpec] {
-        (operations ?? []).filter { $0.supported && $0.effectClass == .passiveRead }
+    public func passiveReadOperations(autoSweepOnly: Bool = false) -> [PluginOperationSpec] {
+        (operations ?? []).filter { op in
+            guard op.supported && op.effectClass == .passiveRead else { return false }
+            if autoSweepOnly {
+                return op.autoSweep != false
+            }
+            return true
+        }
     }
 }
 

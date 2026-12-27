@@ -1,14 +1,27 @@
 import Foundation
 
 public enum TemplateRenderer {
+    private static let placeholderRegex = try? NSRegularExpression(pattern: #"\{\{([a-zA-Z0-9_]+)\}\}"#)
+
     public static func render(
         template: String,
         definitions: [TemplateVariable],
         values: [String: String]
     ) throws -> String {
-        let defMap = Dictionary(uniqueKeysWithValues: definitions.map { ($0.name, $0) })
+        var defMap: [String: TemplateVariable] = [:]
+        for def in definitions {
+            if defMap[def.name] != nil {
+                throw PiplyError(code: .invalidArgs, message: "Duplicate template variable definition '\(def.name)'.")
+            }
+            defMap[def.name] = def
+        }
         let resolved = try resolveVariables(definitions: definitions, values: values)
-        return try substitutePlaceholders(template: template, defMap: defMap, resolved: resolved)
+        return try substituteSinglePass(in: template) { name in
+            guard defMap[name] != nil, let val = resolved[name] else {
+                throw PiplyError(code: .invalidArgs, message: "Unknown template placeholder '{{\(name)}}'.")
+            }
+            return val
+        }
     }
 
     public static func substituteArgs(
@@ -16,18 +29,15 @@ public enum TemplateRenderer {
         variables: [String: String]
     ) throws -> [String] {
         try args.map { arg in
-            var output = arg
-            let matches = findPlaceholders(in: arg)
-            for name in matches {
+            try substituteSinglePass(in: arg) { name in
                 guard let value = variables[name] else {
                     throw PiplyError(code: .invalidArgs, message: "Missing argument placeholder '{{\(name)}}'.")
                 }
                 guard !value.contains("\0"), !value.contains("\n"), !value.contains("\r") else {
                     throw PiplyError(code: .invalidArgs, message: "Argument '{{\(name)}}' contains forbidden bytes.")
                 }
-                output = output.replacingOccurrences(of: "{{\(name)}}", with: value)
+                return value
             }
-            return output
         }
     }
 
@@ -51,31 +61,31 @@ public enum TemplateRenderer {
         return resolved
     }
 
-    private static func substitutePlaceholders(
-        template: String,
-        defMap: [String: TemplateVariable],
-        resolved: [String: String]
+    /// Replaces placeholders in original index ranges in a single pass so substituted text is never re-parsed.
+    private static func substituteSinglePass(
+        in text: String,
+        resolve: (String) throws -> String
     ) throws -> String {
-        let placeholders = findPlaceholders(in: template)
-        var output = template
-        for name in Set(placeholders) {
-            guard defMap[name] != nil, let val = resolved[name] else {
-                throw PiplyError(code: .invalidArgs, message: "Unknown template placeholder '{{\(name)}}'.")
-            }
-            output = output.replacingOccurrences(of: "{{\(name)}}", with: val)
-        }
-        return output
-    }
+        guard let regex = placeholderRegex else { return text }
+        let fullRange = NSRange(text.startIndex..<text.endIndex, in: text)
+        let matches = regex.matches(in: text, range: fullRange)
+        if matches.isEmpty { return text }
 
-    private static func findPlaceholders(in text: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: #"\{\{([a-zA-Z0-9_]+)\}\}"#) else {
-            return []
+        var output = ""
+        output.reserveCapacity(text.count)
+        var cursor = text.startIndex
+        for match in matches {
+            guard let tokenRange = Range(match.range, in: text),
+                  let nameRange = Range(match.range(at: 1), in: text) else {
+                continue
+            }
+            output.append(contentsOf: text[cursor..<tokenRange.lowerBound])
+            let name = String(text[nameRange])
+            output.append(try resolve(name))
+            cursor = tokenRange.upperBound
         }
-        let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return regex.matches(in: text, range: range).compactMap { match in
-            guard let swiftRange = Range(match.range(at: 1), in: text) else { return nil }
-            return String(text[swiftRange])
-        }
+        output.append(contentsOf: text[cursor..<text.endIndex])
+        return output
     }
 
     private static func validateValue(_ value: String, for def: TemplateVariable) throws {
@@ -85,7 +95,10 @@ public enum TemplateRenderer {
                 message: "Template variable '\(def.name)' contains forbidden newline or NUL character."
             )
         }
-        if value.isEmpty && def.required != true {
+        if value.isEmpty {
+            if def.required == true {
+                throw PiplyError(code: .invalidArgs, message: "Required template variable '\(def.name)' is empty.")
+            }
             return
         }
         try validateTypedValue(value, type: def.type, name: def.name)
