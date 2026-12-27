@@ -28,6 +28,7 @@ extension CapabilityEngine {
         var projected: [String: JSONValue] = [:]
         var schema: [SchemaFieldSummary] = []
 
+        var finalOutcome = outcome ?? .rejected
         if outcome == nil {
             drifts.append(ContractDrift(
                 operationId: ctx.op.id,
@@ -35,15 +36,16 @@ extension CapabilityEngine {
                 kind: .unexpectedStatus,
                 detail: "HTTP \(response.statusCode) is not in acceptedStatuses."
             ))
-        } else {
+        } else if outcome == .ok || outcome == .applied || outcome == .pendingRestart {
             let expectedMime = expectedContentType(statusCode: response.statusCode, op: ctx.op)
             let actualMime = response.normalizedContentType
-            if let expectedMime, let actualMime, actualMime != expectedMime {
+            if let expectedMime, actualMime != expectedMime {
+                let gotLabel = actualMime ?? "missing"
                 drifts.append(ContractDrift(
                     operationId: ctx.op.id,
                     fieldKey: nil,
                     kind: .unexpectedContentType,
-                    detail: "Expected Content-Type '\(expectedMime)', received '\(actualMime)'."
+                    detail: "Expected Content-Type '\(expectedMime)', received '\(gotLabel)'."
                 ))
             }
             if expectsJSON(expectedMime: expectedMime) {
@@ -51,16 +53,19 @@ extension CapabilityEngine {
                 projected = parsed.projected
                 drifts.append(contentsOf: parsed.drifts)
                 schema = parsed.schema
+                if parsed.drifts.contains(where: { $0.kind == .invalidPayload }) {
+                    finalOutcome = .rejected
+                }
             }
         }
 
-        let finalOutcome = outcome ?? .rejected
         let reconciled = reconcileIfNeeded(ctx: ctx, outcome: finalOutcome)
         return CapabilityInvocationResult(
             operationId: ctx.op.id,
             effectClass: ctx.op.effectClass,
             outcome: finalOutcome,
             statusCode: response.statusCode,
+            contentType: response.normalizedContentType,
             latencyMs: response.latencyMs,
             projected: projected,
             drifts: drifts,
@@ -133,7 +138,7 @@ extension CapabilityEngine {
                 sawNull = true
                 continue
             }
-            if let sanitized = sanitizeProjectedValue(found, spec: spec, opId: opId) {
+            if let sanitized = sanitizeProjectedValue(found, spec: spec, opId: opId, drifts: &drifts) {
                 projected[spec.key] = sanitized
                 return
             }
@@ -149,14 +154,13 @@ extension CapabilityEngine {
             return
         }
         if sawNull {
-            if spec.required == true {
-                drifts.append(ContractDrift(
-                    operationId: opId,
-                    fieldKey: spec.key,
-                    kind: .nullValue,
-                    detail: "Required field '\(spec.key)' was null."
-                ))
-            }
+            let label = spec.required == true ? "Required" : "Optional"
+            drifts.append(ContractDrift(
+                operationId: opId,
+                fieldKey: spec.key,
+                kind: .nullValue,
+                detail: "\(label) field '\(spec.key)' was null."
+            ))
             return
         }
         if spec.required == true {
@@ -189,7 +193,12 @@ extension CapabilityEngine {
     }
 
     /// Reconstructs values from approved leaves only; stringifies unsafe integers (> 2^53 - 1) and opaque IDs.
-    func sanitizeProjectedValue(_ value: JSONValue, spec: ProjectionFieldSpec, opId: String) -> JSONValue? {
+    func sanitizeProjectedValue(
+        _ value: JSONValue,
+        spec: ProjectionFieldSpec,
+        opId: String,
+        drifts: inout [ContractDrift]
+    ) -> JSONValue? {
         switch spec.valueType {
         case .string, .bool, .opaqueId, .double, .int, .uint64:
             return sanitizeScalarValue(value, expected: spec.valueType)
@@ -201,11 +210,25 @@ extension CapabilityEngine {
             return .array(items)
         case .array:
             guard case let .array(items) = value else { return nil }
-            return .array(sanitizeArray(items, itemProjection: spec.itemProjection, opId: opId))
+            return .array(sanitizeArray(
+                items,
+                fieldKey: spec.key,
+                itemProjection: spec.itemProjection,
+                opId: opId,
+                drifts: &drifts
+            ))
         case .object:
             guard case let .object(dict) = value else { return nil }
-            return .object(sanitizeObject(dict, objectProjection: spec.objectProjection, opId: opId))
+            return .object(sanitizeObject(dict, objectProjection: spec.objectProjection, opId: opId, drifts: &drifts))
         }
+    }
+
+    private func sanitizeSignedInt(_ num: Int64) -> JSONValue {
+        // Inclusive range check avoids Int64.min abs() overflow trap (R2-P1-11).
+        if num > Self.maxSafeJSONInt || num < -Self.maxSafeJSONInt {
+            return .string(String(num))
+        }
+        return .int(num)
     }
 
     private func sanitizeScalarValue(_ value: JSONValue, expected: ProjectionValueType) -> JSONValue? {
@@ -219,11 +242,11 @@ extension CapabilityEngine {
         case (.double, .double), (.double, .int), (.double, .uint):
             return value
         case let (.int, .int(num)):
-            return abs(num) > Self.maxSafeJSONInt ? .string(String(num)) : .int(num)
+            return sanitizeSignedInt(num)
         case let (.int, .uint(num)), let (.uint64, .uint(num)):
             return num > Self.maxSafeJSONUInt ? .string(String(num)) : .uint(num)
         case let (.uint64, .int(num)) where num >= 0:
-            return num > Self.maxSafeJSONInt ? .string(String(num)) : .int(num)
+            return sanitizeSignedInt(num)
         default:
             return nil
         }
@@ -231,49 +254,66 @@ extension CapabilityEngine {
 
     private func sanitizeArray(
         _ items: [JSONValue],
+        fieldKey: String,
         itemProjection: [ProjectionFieldSpec]?,
-        opId: String
+        opId: String,
+        drifts: inout [ContractDrift]
     ) -> [JSONValue] {
-        items.map { item in
-            if let itemProjection, case let .object(dict) = item {
-                return .object(projectApprovedSubfields(dict, specs: itemProjection, opId: opId))
+        var result: [JSONValue] = []
+        for item in items {
+            if let itemProjection {
+                // Enforce declared object shape: omit non-object rows and record value-free drift (R2-P1-10).
+                guard case let .object(dict) = item else {
+                    drifts.append(ContractDrift(
+                        operationId: opId,
+                        fieldKey: fieldKey,
+                        kind: .typeMismatch,
+                        detail: "Array '\(fieldKey)' contained non-object element; omitted."
+                    ))
+                    continue
+                }
+                let projected = projectApprovedSubfields(dict, specs: itemProjection, opId: opId, drifts: &drifts)
+                result.append(.object(projected))
+                continue
             }
             switch item {
             case .string, .bool, .double, .null:
-                return item
+                result.append(item)
             case let .int(num):
-                return abs(num) > Self.maxSafeJSONInt ? .string(String(num)) : .int(num)
+                result.append(sanitizeSignedInt(num))
             case let .uint(num):
-                return num > Self.maxSafeJSONUInt ? .string(String(num)) : .uint(num)
+                result.append(num > Self.maxSafeJSONUInt ? .string(String(num)) : .uint(num))
             case let .object(dict):
-                return .object(["_type": .string("object"), "_fieldCount": .int(Int64(dict.count))])
+                result.append(.object(["_type": .string("object"), "_fieldCount": .int(Int64(dict.count))]))
             case let .array(nested):
-                return .object(["_type": .string("array"), "_itemCount": .int(Int64(nested.count))])
+                result.append(.object(["_type": .string("array"), "_itemCount": .int(Int64(nested.count))]))
             }
         }
+        return result
     }
 
     private func sanitizeObject(
         _ dict: [String: JSONValue],
         objectProjection: [ProjectionFieldSpec]?,
-        opId: String
+        opId: String,
+        drifts: inout [ContractDrift]
     ) -> [String: JSONValue] {
         guard let objectProjection else {
             return ["_fieldCount": .int(Int64(dict.count))]
         }
-        return projectApprovedSubfields(dict, specs: objectProjection, opId: opId)
+        return projectApprovedSubfields(dict, specs: objectProjection, opId: opId, drifts: &drifts)
     }
 
     private func projectApprovedSubfields(
         _ dict: [String: JSONValue],
         specs: [ProjectionFieldSpec],
-        opId: String
+        opId: String,
+        drifts: inout [ContractDrift]
     ) -> [String: JSONValue] {
         var out: [String: JSONValue] = [:]
-        var subDrifts: [ContractDrift] = []
         let tree = JSONValue.object(dict)
         for subSpec in specs {
-            extractField(spec: subSpec, from: tree, opId: opId, into: &out, drifts: &subDrifts)
+            extractField(spec: subSpec, from: tree, opId: opId, into: &out, drifts: &drifts)
         }
         return out
     }
@@ -304,6 +344,7 @@ extension CapabilityEngine {
               let reconcileId = ctx.op.reconcileOperation else {
             return nil
         }
+        if let rem = ctx.remainingMs, rem <= 0 { return nil }
         return try? invoke(
             plugin: ctx.plugin,
             instance: ctx.instance,

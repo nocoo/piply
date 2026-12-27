@@ -35,13 +35,14 @@ enum CLICapabilityCommands {
             pinnedState: pinned
         )
         let ident = CLICommands.verifiedIdentity(ctx: ctx, instanceId: inst.id)
+        let freshPinned = try? ctx.supervisor.readPidState(instanceId: inst.id)
         let res = try ctx.capabilityEngine.executeExitSwitch(
             plan: plan,
             plugin: plugin,
             instance: inst,
             confirmedExternalWrite: parsed.hasFlag("--yes"),
             expectedIdentity: ident,
-            pinnedState: pinned
+            pinnedState: freshPinned
         )
         let suffix = res.outcome == .pendingRestart ? "pendingRestart (restart required)" : res.outcome.rawValue
         return formatCapabilityResult(
@@ -85,21 +86,42 @@ enum CLICapabilityCommands {
             pattern: name,
             pinnedState: pinned
         )
+        if !parsed.hasFlag("--yes") {
+            let msg = "Group flow cut for '\(plan.pattern)' "
+                + "(\(plan.exactMatchCount) exact, \(plan.suffixMatchCount) suffix) requires --yes confirmation."
+            if parsed.jsonOutput {
+                let errPayload = CLIErrorPayload(code: PiplyErrorCode.invalidArgs.rawValue, message: msg)
+                let env = CLIEnvelope(ok: false, command: "cut-flows", data: plan, error: errPayload)
+                return CLIExecutionResult(
+                    exitCode: PiplyErrorCode.invalidArgs.exitCode,
+                    stdout: CLIFormatter.encodeJSON(env) + "\n"
+                )
+            }
+            let preview = plan.matchedRows.prefix(5).map { "  - \($0.id) \($0.name) (\($0.matchKind))" }
+                .joined(separator: "\n")
+            let details = preview.isEmpty ? "" : "\n\(preview)"
+            return CLIExecutionResult(
+                exitCode: PiplyErrorCode.invalidArgs.exitCode,
+                stdout: "",
+                stderr: "[\(PiplyErrorCode.invalidArgs.rawValue)] \(msg)\n\(plan.scopeDescription)\(details)\n"
+            )
+        }
         let ident = CLICommands.verifiedIdentity(ctx: ctx, instanceId: inst.id)
+        let freshPinned = try? ctx.supervisor.readPidState(instanceId: inst.id)
         let res = try ctx.capabilityEngine.executeFlowCut(
             plan: plan,
             plugin: plugin,
             instance: inst,
-            confirmedGroupCut: parsed.hasFlag("--yes"),
+            confirmedGroupCut: true,
             expectedIdentity: ident,
-            pinnedState: pinned
+            pinnedState: freshPinned
         )
-        let closed = res.projected["closed"]?.int(at: []) ?? 0
+        let closedLabel = res.projected["closed"]?.int(at: []).map(String.init) ?? "unknown"
         return formatCapabilityResult(
             command: "cut-flows",
             res: res,
             parsed: parsed,
-            plainText: "cut-flows \(name): \(res.outcome.rawValue) closed=\(closed)\n"
+            plainText: "cut-flows \(name): \(res.outcome.rawValue) closed=\(closedLabel)\n"
         )
     }
 
@@ -218,11 +240,20 @@ private extension CLICapabilityCommands {
                 jsonOutput: parsed.jsonOutput
             )
         }
-        if res.drifts.contains(where: { $0.kind == .reconcileMismatch }) {
+        if res.drifts.contains(where: { $0.kind == .reconcileMismatch || $0.kind == .invalidPayload }) {
             return formatCapabilityError(
                 command: command,
                 code: .indeterminate,
-                message: "Operation '\(res.operationId)' applied but reconciliation readback did not match.",
+                message: "Operation '\(res.operationId)' produced invalid or mismatched confirmation.",
+                data: res,
+                jsonOutput: parsed.jsonOutput
+            )
+        }
+        if res.effectClass == .mutation && res.drifts.contains(where: { $0.kind == .missingRequired }) {
+            return formatCapabilityError(
+                command: command,
+                code: .indeterminate,
+                message: "Operation '\(res.operationId)' applied without required confirmation evidence.",
                 data: res,
                 jsonOutput: parsed.jsonOutput
             )

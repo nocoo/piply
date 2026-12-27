@@ -94,12 +94,12 @@ public struct CapabilityEngine: Sendable {
 
         for op in passiveOps {
             let currentNs = DispatchTime.now().uptimeNanoseconds
-            if currentNs >= deadlineNs {
+            let remainingMs = currentNs >= deadlineNs ? 0 : Int((deadlineNs &- currentNs) / 1_000_000)
+            if remainingMs <= 0 {
                 exhausted = true
                 items.append(makeDoctorItem(op.id, status: .timeout, detail: "Doctor wall-clock budget exhausted."))
                 continue
             }
-            let remainingMs = max(50, Int((deadlineNs - currentNs) / 1_000_000))
             let opBudget = min(op.timeoutMs ?? 2000, remainingMs)
             let item = evaluatePassiveDoctorOp(
                 plugin: plugin,
@@ -108,7 +108,8 @@ public struct CapabilityEngine: Sendable {
                 pinnedState: pinnedState,
                 timeoutMs: opBudget
             )
-            if item.status == .timeout && DispatchTime.now().uptimeNanoseconds >= deadlineNs {
+            // Recheck wall deadline after EVERY op, including a late successful final call (P2-07).
+            if DispatchTime.now().uptimeNanoseconds >= deadlineNs {
                 exhausted = true
             }
             items.append(item)
@@ -194,12 +195,15 @@ extension CapabilityEngine {
         pinnedState: RuntimePidState?
     ) -> LocalEndpoint? {
         guard let ref else { return nil }
+        let strictlyPinned = pinnedState?.pinnedEndpointsResolved == true
         if ref == "metrics" {
-            let hp = pinnedState?.pinnedMetricsEndpoint ?? instance.metricsEndpoint
+            let fallback = pinnedState?.pinnedMetricsEndpoint ?? instance.metricsEndpoint
+            let hp = strictlyPinned ? pinnedState?.pinnedMetricsEndpoint : fallback
             return hp.map { .loopbackTCP($0) }
         }
         if ref == "control" {
-            return pinnedState?.pinnedControlEndpoint ?? instance.controlEndpoint
+            let fallback = pinnedState?.pinnedControlEndpoint ?? instance.controlEndpoint
+            return strictlyPinned ? pinnedState?.pinnedControlEndpoint : fallback
         }
         return nil
     }
@@ -241,7 +245,7 @@ extension CapabilityEngine {
         let (body, headers) = try buildBody(binding: op.bodyBinding, inputs: inputs)
         var effectiveTimeout = op.timeoutMs ?? 2000
         if let timeoutOverrideMs {
-            effectiveTimeout = min(effectiveTimeout, max(50, timeoutOverrideMs))
+            effectiveTimeout = min(effectiveTimeout, max(1, timeoutOverrideMs))
         }
         return LocalHTTPRequest(
             method: method,
@@ -295,7 +299,7 @@ extension CapabilityEngine {
     func computeRemainingMs(budgetMs: Int?, elapsedNs: UInt64) -> Int? {
         guard let budgetMs else { return nil }
         let elapsedMs = Int(elapsedNs / 1_000_000)
-        return max(50, budgetMs - elapsedMs)
+        return max(0, budgetMs - elapsedMs)
     }
 
     func evaluatePassiveDoctorOp(
@@ -341,6 +345,7 @@ extension CapabilityEngine {
             operationId: opId,
             status: status,
             statusCode: res?.statusCode,
+            contentType: res?.contentType,
             latencyMs: res?.latencyMs,
             drifts: res?.drifts ?? [],
             detail: detail

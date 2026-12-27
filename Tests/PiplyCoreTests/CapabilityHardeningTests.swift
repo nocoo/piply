@@ -254,7 +254,9 @@ final class CapabilityHardeningTests: XCTestCase {
             currentActiveExit: nil,
             candidateExits: ["us1"],
             requiresExternalPersistenceConfirmation: false,
-            pinnedGeneration: 1
+            pinnedConfigMode: "template",
+            pinnedGeneration: 1,
+            pinnedLaunchId: nil
         )
         XCTAssertThrowsError(try engine.executeExitSwitch(
             plan: swPlan,
@@ -271,7 +273,8 @@ final class CapabilityHardeningTests: XCTestCase {
             suffixMatchCount: 0,
             matchedRows: [],
             scopeDescription: "scope",
-            pinnedGeneration: 1
+            pinnedGeneration: 1,
+            pinnedLaunchId: nil
         )
         XCTAssertThrowsError(try engine.executeFlowCut(
             plan: cutPlan,

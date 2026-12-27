@@ -69,7 +69,7 @@ public struct LocalHTTPTransport: Sendable {
         preWriteVerifier: ((Int32) throws -> Void)? = nil
     ) throws -> LocalHTTPResponse {
         let startMono = DispatchTime.now().uptimeNanoseconds
-        let deadline = Date().addingTimeInterval(Double(max(50, request.timeoutMs)) / 1000.0)
+        let deadline = Date().addingTimeInterval(Double(max(1, request.timeoutMs)) / 1000.0)
         let (fd, hostHeader) = try connect(endpoint: endpoint, deadline: deadline)
         defer { Darwin.close(fd) }
 
@@ -207,7 +207,7 @@ private extension LocalHTTPTransport {
                 )
             }
             let codings = te.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
-            guard codings.last == "chunked" else {
+            guard codings == ["chunked"] else {
                 throw PiplyError(code: .runtimeError, message: "Unsupported HTTP Transfer-Encoding.")
             }
             return try readChunkedBody(fd: fd, initial: initialRemainder, maxBytes: maxBytes, deadline: deadline)

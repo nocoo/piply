@@ -6,7 +6,9 @@ public struct ExitSwitchPlan: Sendable, Equatable {
     public let currentActiveExit: String?
     public let candidateExits: [String]
     public let requiresExternalPersistenceConfirmation: Bool
+    public let pinnedConfigMode: String
     public let pinnedGeneration: Int?
+    public let pinnedLaunchId: String?
 }
 
 public struct FlowCutPreviewRow: Sendable, Codable, Equatable {
@@ -23,12 +25,13 @@ public struct FlowCutPlan: Sendable, Codable, Equatable {
     public let matchedRows: [FlowCutPreviewRow]
     public let scopeDescription: String
     public let pinnedGeneration: Int?
+    public let pinnedLaunchId: String?
 
     public var totalMatchCount: Int { exactMatchCount + suffixMatchCount }
 }
 
 public extension CapabilityEngine {
-    /// Centralized pre-flight for exit switching shared by CLI and UI (P1-14).
+    /// Centralized pre-flight for exit switching shared by CLI and UI (P1-14, R2-P1-08, R2-P1-09).
     func planExitSwitch(
         plugin: LoadedPlugin,
         instance: InstanceDefinition,
@@ -52,34 +55,37 @@ public extension CapabilityEngine {
             policy: .passiveOnly,
             pinnedState: pinnedState
         )
-        var candidates: [String] = []
-        if let listed = statusRes.projected["exits"]?.stringArray(at: []) {
-            candidates = listed
+        guard statusRes.outcome == .ok,
+              !statusRes.drifts.contains(where: { $0.kind == .invalidPayload }),
+              let candidates = statusRes.projected["exits"]?.stringArray(at: []),
+              !candidates.isEmpty else {
+            throw PiplyError(
+                code: .runtimeError,
+                message: "Unable to read candidate exits from telemetry.status before switching."
+            )
         }
-        if !candidates.isEmpty && !candidates.contains(trimmed) {
+        guard candidates.contains(trimmed) else {
             throw PiplyError(
                 code: .invalidArgs,
                 message: "Exit '\(trimmed)' is not in current candidate list (\(candidates.joined(separator: ", ")))."
             )
         }
         let currentActive = statusRes.projected["activeExit"]?.string(at: [])
-        let needsExternalConfirm: Bool
-        if op.mayPersistExternalConfig == true, case .externalConfig = instance.configSource {
-            needsExternalConfirm = true
-        } else {
-            needsExternalConfirm = false
-        }
+        let effectiveMode = pinnedState?.pinnedConfigMode ?? instance.configSource.modeKey
+        let needsExternalConfirm = op.mayPersistExternalConfig == true && effectiveMode == "externalConfig"
         return ExitSwitchPlan(
             instanceId: instance.id,
             exitName: trimmed,
             currentActiveExit: currentActive,
             candidateExits: candidates,
             requiresExternalPersistenceConfirmation: needsExternalConfirm,
-            pinnedGeneration: pinnedState?.generation
+            pinnedConfigMode: effectiveMode,
+            pinnedGeneration: pinnedState?.generation,
+            pinnedLaunchId: pinnedState?.launchId
         )
     }
 
-    /// Executes a planned exit switch and verifies reconciled activeExit when outcome == .applied (P1-15).
+    /// Executes a planned exit switch bound to exact launch identity & verifies reconciled activeExit (R2-P1-08/09).
     func executeExitSwitch(
         plan: ExitSwitchPlan,
         plugin: LoadedPlugin,
@@ -92,12 +98,11 @@ public extension CapabilityEngine {
             let msg = "Switching exits on an externalConfig instance may persist to disk; confirmation required."
             throw PiplyError(code: .invalidArgs, message: msg)
         }
-        if let plannedGen = plan.pinnedGeneration, let curGen = pinnedState?.generation, plannedGen != curGen {
-            throw PiplyError(
-                code: .requestConflict,
-                message: "Instance generation changed from \(plannedGen) to \(curGen) before switch."
-            )
-        }
+        try verifyPinnedLaunchBinding(
+            plannedGeneration: plan.pinnedGeneration,
+            plannedLaunchId: plan.pinnedLaunchId,
+            currentPinned: pinnedState
+        )
         let raw = try invoke(
             plugin: plugin,
             instance: instance,
@@ -126,6 +131,7 @@ public extension CapabilityEngine {
             effectClass: raw.effectClass,
             outcome: raw.outcome,
             statusCode: raw.statusCode,
+            contentType: raw.contentType,
             latencyMs: raw.latencyMs,
             projected: raw.projected,
             drifts: drifts,
@@ -134,7 +140,7 @@ public extension CapabilityEngine {
         )
     }
 
-    /// Computes exact + dot-prefixed suffix match counts and approved rows before a group cut (P1-14).
+    /// Requires a valid, successful flows.list read to compute exact + suffix match preview (R2-P1-09).
     func planFlowCut(
         plugin: LoadedPlugin,
         instance: InstanceDefinition,
@@ -151,45 +157,39 @@ public extension CapabilityEngine {
                 message: "Plugin '\(plugin.manifest.id)' does not support cutting flows by name."
             )
         }
-        let lowerPat = trimmed.lowercased()
-        let suffix = "." + lowerPat
-        var exactCount = 0
-        var suffixCount = 0
-        var rows: [FlowCutPreviewRow] = []
-
-        if let listRes = try? invoke(
+        let listRes = try invoke(
             plugin: plugin,
             instance: instance,
             operationId: "flows.list",
             policy: .passiveOnly,
             pinnedState: pinnedState
-        ), listRes.outcome == .ok, case let .array(items) = listRes.projected["flows"] {
-            for item in items {
-                guard case let .object(dict) = item else { continue }
-                var host = ""
-                if let nameVal = dict["name"]?.string(at: []) { host = nameVal }
-                let lowerHost = host.lowercased()
-                var rowId = "-"
-                if let idVal = dict["id"]?.string(at: []) { rowId = idVal }
-                if lowerHost == lowerPat {
-                    exactCount += 1
-                    rows.append(FlowCutPreviewRow(id: rowId, name: host, matchKind: "exact"))
-                } else if lowerHost.hasSuffix(suffix) {
-                    suffixCount += 1
-                    rows.append(FlowCutPreviewRow(id: rowId, name: host, matchKind: "suffix"))
-                }
-            }
+        )
+        if listRes.outcome == .unsupported {
+            throw PiplyError(
+                code: .capabilityUnsupported,
+                message: "Flow listing is disabled on this endpoint; cannot preview group cut."
+            )
         }
+        guard listRes.outcome == .ok,
+              !listRes.drifts.contains(where: { $0.kind == .invalidPayload }),
+              case let .array(items) = listRes.projected["flows"] else {
+            throw PiplyError(
+                code: .runtimeError,
+                message: "Unable to read active flows before group cut (outcome: \(listRes.outcome.rawValue))."
+            )
+        }
+        let matched = matchFlowPreviewRows(items: items, pattern: trimmed)
         var scope = "Closes all active flows matching exact host name or dot-prefixed subdomain suffix (.\(trimmed))."
         if let explicitScope = op.matchScopeDescription { scope = explicitScope }
         return FlowCutPlan(
             instanceId: instance.id,
             pattern: trimmed,
-            exactMatchCount: exactCount,
-            suffixMatchCount: suffixCount,
-            matchedRows: rows,
+            exactMatchCount: matched.exactCount,
+            suffixMatchCount: matched.suffixCount,
+            matchedRows: matched.rows,
             scopeDescription: scope,
-            pinnedGeneration: pinnedState?.generation
+            pinnedGeneration: pinnedState?.generation,
+            pinnedLaunchId: pinnedState?.launchId
         )
     }
 
@@ -208,13 +208,12 @@ public extension CapabilityEngine {
                 message: "Group flow cut for '\(plan.pattern)' (\(counts)) requires confirmation."
             )
         }
-        if let plannedGen = plan.pinnedGeneration, let curGen = pinnedState?.generation, plannedGen != curGen {
-            throw PiplyError(
-                code: .requestConflict,
-                message: "Instance generation changed from \(plannedGen) to \(curGen) before flow cut."
-            )
-        }
-        return try invoke(
+        try verifyPinnedLaunchBinding(
+            plannedGeneration: plan.pinnedGeneration,
+            plannedLaunchId: plan.pinnedLaunchId,
+            currentPinned: pinnedState
+        )
+        let raw = try invoke(
             plugin: plugin,
             instance: instance,
             operationId: "flows.cutByName",
@@ -223,5 +222,87 @@ public extension CapabilityEngine {
             expectedIdentity: expectedIdentity,
             pinnedState: pinnedState
         )
+        var drifts = raw.drifts
+        if raw.outcome == .applied && raw.projected["closed"]?.int(at: []) == nil {
+            drifts.append(ContractDrift(
+                operationId: raw.operationId,
+                fieldKey: "closed",
+                kind: .missingRequired,
+                detail: "Flow cut returned applied without a verified closed count."
+            ))
+        }
+        return CapabilityInvocationResult(
+            operationId: raw.operationId,
+            effectClass: raw.effectClass,
+            outcome: raw.outcome,
+            statusCode: raw.statusCode,
+            contentType: raw.contentType,
+            latencyMs: raw.latencyMs,
+            projected: raw.projected,
+            drifts: drifts,
+            schemaSummary: raw.schemaSummary,
+            reconciled: raw.reconciled
+        )
+    }
+}
+
+private extension CapabilityEngine {
+    func verifyPinnedLaunchBinding(
+        plannedGeneration: Int?,
+        plannedLaunchId: String?,
+        currentPinned: RuntimePidState?
+    ) throws {
+        if let plannedGen = plannedGeneration {
+            guard let currentPinned else {
+                throw PiplyError(
+                    code: .requestConflict,
+                    message: "Running generation \(plannedGen) is no longer active; restart or re-plan."
+                )
+            }
+            guard currentPinned.generation == plannedGen else {
+                throw PiplyError(
+                    code: .requestConflict,
+                    message: "Instance generation changed from \(plannedGen) to \(currentPinned.generation)."
+                )
+            }
+        }
+        if let plannedId = plannedLaunchId {
+            guard currentPinned?.launchId == plannedId else {
+                throw PiplyError(
+                    code: .requestConflict,
+                    message: "Running launch identity changed before execution; re-plan required."
+                )
+            }
+        }
+    }
+
+    struct MatchedFlowsPreview {
+        let exactCount: Int
+        let suffixCount: Int
+        let rows: [FlowCutPreviewRow]
+    }
+
+    func matchFlowPreviewRows(items: [JSONValue], pattern: String) -> MatchedFlowsPreview {
+        let lowerPat = pattern.lowercased()
+        let suffix = "." + lowerPat
+        var exactCount = 0
+        var suffixCount = 0
+        var rows: [FlowCutPreviewRow] = []
+        for item in items {
+            guard case let .object(dict) = item else { continue }
+            var host = ""
+            if let nameVal = dict["name"]?.string(at: []) { host = nameVal }
+            let lowerHost = host.lowercased()
+            var rowId = "-"
+            if let idVal = dict["id"]?.string(at: []) { rowId = idVal }
+            if lowerHost == lowerPat {
+                exactCount += 1
+                rows.append(FlowCutPreviewRow(id: rowId, name: host, matchKind: "exact"))
+            } else if lowerHost.hasSuffix(suffix) {
+                suffixCount += 1
+                rows.append(FlowCutPreviewRow(id: rowId, name: host, matchKind: "suffix"))
+            }
+        }
+        return MatchedFlowsPreview(exactCount: exactCount, suffixCount: suffixCount, rows: rows)
     }
 }

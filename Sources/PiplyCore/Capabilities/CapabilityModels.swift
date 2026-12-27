@@ -70,6 +70,7 @@ public struct CapabilityInvocationResult: Sendable, Codable, Equatable {
     public let effectClass: EffectClass
     public let outcome: OperationStatusOutcome
     public let statusCode: Int?
+    public let contentType: String?
     public let latencyMs: Double?
     public let projected: [String: JSONValue]
     public let drifts: [ContractDrift]
@@ -90,6 +91,7 @@ public struct PassiveDoctorItem: Sendable, Codable, Equatable {
     public let operationId: String
     public let status: PassiveDoctorStatus
     public let statusCode: Int?
+    public let contentType: String?
     public let latencyMs: Double?
     public let drifts: [ContractDrift]
     public let detail: String?

@@ -289,11 +289,11 @@ final class PluginEngineTests: XCTestCase {
           },
           "proxy": { "protocols": ["socks5"], "defaultHost": "127.0.0.1", "supportsUDP": false },
           "health": { "probe": "socks5Handshake", "readinessTimeoutSec": 5, "logSignals": [] },
-          "endpoints": { "admin": { "transport": "loopbackHttp", "optional": true } },
+          "endpoints": { "metrics": { "transport": "loopbackHttp", "optional": true } },
           "operations": [
             {
               "id": "telemetry.metrics",
-              "endpointRef": "admin",
+              "endpointRef": "metrics",
               "effectClass": "passiveRead",
               "supported": true,
               "method": "GET",

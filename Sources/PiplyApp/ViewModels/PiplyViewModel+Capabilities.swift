@@ -104,12 +104,14 @@ extension PiplyViewModel {
                     if res.outcome == .unsupported {
                         self.flowsByInstance[instanceId] = []
                         self.flowsErrorByInstance[instanceId] = "Flow tracking is disabled on this endpoint."
-                    } else if res.outcome == .rejected {
+                    } else if res.outcome == .rejected || res.drifts.contains(where: { $0.kind == .invalidPayload }) {
                         let code = res.statusCode ?? 0
-                        self.flowsErrorByInstance[instanceId] = "Endpoint rejected flow list (HTTP \(code))."
-                    } else {
+                        self.flowsErrorByInstance[instanceId] = "Invalid or rejected flow list (HTTP \(code))."
+                    } else if let flows = res.projected["flows"]?.array(at: []) {
                         self.flowsErrorByInstance[instanceId] = nil
-                        self.flowsByInstance[instanceId] = res.projected["flows"]?.array(at: []) ?? []
+                        self.flowsByInstance[instanceId] = flows
+                    } else {
+                        self.flowsErrorByInstance[instanceId] = "Endpoint omitted required flow list."
                     }
                 }
             } catch {
@@ -180,20 +182,7 @@ extension PiplyViewModel {
             Task { @MainActor in
                 guard let self else { return }
                 self.busyInstanceIds.remove(plan.instanceId)
-                switch result {
-                case let .success(res):
-                    if res.outcome == .applied {
-                        let closed = res.projected["closed"]?.int(at: []) ?? 0
-                        self.statusNotice = "Closed \(closed) flow(s) matching '\(plan.pattern)'"
-                        self.errorNotice = nil
-                    } else {
-                        let code = res.statusCode ?? 0
-                        self.errorNotice = "Flow cut failed: \(res.outcome.rawValue) (HTTP \(code))"
-                    }
-                    self.loadFlows(instanceId: plan.instanceId)
-                case let .failure(err):
-                    self.errorNotice = "\(err)"
-                }
+                self.applyFlowCutOutcome(plan: plan, result: result)
             }
         }
     }
@@ -255,6 +244,28 @@ extension PiplyViewModel {
 }
 
 private extension PiplyViewModel {
+    func applyFlowCutOutcome(plan: FlowCutPlan, result: Result<CapabilityInvocationResult, Error>) {
+        switch result {
+        case let .success(res):
+            if res.outcome == .applied {
+                let badDrift = res.drifts.contains { $0.kind == .missingRequired || $0.kind == .invalidPayload }
+                if let closed = res.projected["closed"]?.int(at: []), !badDrift {
+                    statusNotice = "Closed \(closed) flow(s) matching '\(plan.pattern)'"
+                    errorNotice = nil
+                } else {
+                    errorNotice = "Flow cut applied for '\(plan.pattern)', "
+                        + "but endpoint omitted closed count (indeterminate)."
+                }
+            } else {
+                let code = res.statusCode ?? 0
+                errorNotice = "Flow cut failed: \(res.outcome.rawValue) (HTTP \(code))"
+            }
+            loadFlows(instanceId: plan.instanceId)
+        case let .failure(err):
+            errorNotice = "\(err)"
+        }
+    }
+
     func applySwitchOutcome(plan: ExitSwitchPlan, result: Result<CapabilityInvocationResult, Error>) {
         switch result {
         case let .success(res):

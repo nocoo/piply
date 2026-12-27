@@ -292,6 +292,10 @@ private extension PluginRegistry {
         if let timeout = manifest.health.readinessTimeoutSec, timeout <= 0 {
             throw PiplyError(code: .invalidArgs, message: "health.readinessTimeoutSec must be > 0.")
         }
+        let probe = manifest.health.probe
+        guard probe == "socks5Handshake" || probe == "processAlive" else {
+            throw PiplyError(code: .invalidArgs, message: "Unsupported health.probe '\(probe)'.")
+        }
         for pat in manifest.runtime.logRedactPatterns ?? [] {
             try validateRegex(pat, label: "logRedactPatterns")
         }
@@ -331,8 +335,13 @@ private extension PluginRegistry {
         endpointKeys: Set<String>,
         opById: [String: PluginOperationSpec]
     ) throws {
-        if let ref = op.endpointRef, !endpointKeys.contains(ref) {
-            throw PiplyError(code: .invalidArgs, message: "Operation '\(op.id)' references unknown endpoint '\(ref)'.")
+        guard let ref = op.endpointRef,
+              endpointKeys.contains(ref),
+              ref == "metrics" || ref == "control" else {
+            throw PiplyError(
+                code: .invalidArgs,
+                message: "Operation '\(op.id)' must reference a declared executable endpoint ('metrics' or 'control')."
+            )
         }
         guard let method = op.method, method == "GET" || method == "POST",
               let path = op.pathTemplate, path.hasPrefix("/") else {
