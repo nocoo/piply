@@ -12,6 +12,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var viewModel: PiplyViewModel?
     private var menuBarController: MenuBarPanelController?
     private var workspaceController: WorkspaceWindowController?
+    private let autoStartGroup = DispatchGroup()
     private var terminating = false
     private var isSystemPowerOff = false
 
@@ -63,7 +64,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             vm.refreshStaticState()
 
+            autoStartGroup.enter()
+            let group = autoStartGroup
             DispatchQueue.global(qos: .utility).async {
+                defer { group.leave() }
                 sup.startAutoStartInstances()
             }
         } catch {
@@ -140,42 +144,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard !terminating else { return .terminateLater }
         terminating = true
         controlServer?.setAdmissionFrozen(true)
+        viewModel?.setAdmissionFrozen(true)
         menuBarController?.dismiss()
         workspaceController?.closeIfOpen()
 
-        let currentPolicy = (try? paths.map { try ConfigStore(paths: $0).load().quitPolicy }) ?? .stop
-        let hasRunning = freshRunningCount() > 0
-        let chosenPolicy: QuitPolicy
-        if currentPolicy == .ask && hasRunning && !isSystemPowerOff {
-            guard let decision = promptQuitDecision() else {
-                controlServer?.setAdmissionFrozen(false)
-                terminating = false
-                return .terminateCancel
+        let resolvedPaths = paths
+        let sup = supervisor
+        let powerOff = isSystemPowerOff
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let currentPolicy = (try? resolvedPaths.map { try ConfigStore(paths: $0).load().quitPolicy }) ?? .stop
+            let hasRunning = Self.countRunningInstances(paths: resolvedPaths, supervisor: sup) > 0
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                    return
+                }
+                let chosenPolicy: QuitPolicy
+                if currentPolicy == .ask && hasRunning && !powerOff {
+                    guard let decision = self.promptQuitDecision() else {
+                        self.controlServer?.setAdmissionFrozen(false)
+                        self.viewModel?.setAdmissionFrozen(false)
+                        self.terminating = false
+                        NSApp.reply(toApplicationShouldTerminate: false)
+                        return
+                    }
+                    chosenPolicy = decision
+                } else {
+                    chosenPolicy = currentPolicy == .ask ? .stop : currentPolicy
+                }
+                self.finishQuiescedShutdown(policy: chosenPolicy)
             }
-            chosenPolicy = decision
-        } else {
-            chosenPolicy = currentPolicy == .ask ? .stop : currentPolicy
         }
+        return .terminateLater
+    }
 
+    private func finishQuiescedShutdown(policy: QuitPolicy) {
         let sup = supervisor
         let srv = controlServer
         let lock = ownerLock
         let ctx = ownerContext
+        let vm = viewModel
+        let group = autoStartGroup
         DispatchQueue.global(qos: .userInitiated).async {
-            // Drain all accepted IPC workers BEFORE shutting down supervised instances (P1-08).
-            _ = srv?.beginShutdownAndDrain(timeoutSec: 4.0)
-            sup?.shutdownAll(policy: chosenPolicy) { inst, state in
+            let ipcDrained = srv?.beginShutdownAndDrain(timeoutSec: 4.0) ?? true
+            let autoDrained = group.wait(timeout: .now() + 4.0) == .success
+            let uiDrained = vm?.drainPendingWork(timeoutSec: 4.0) ?? true
+            sup?.beginShutdown()
+            let residuals = sup?.shutdownAll(policy: policy) { inst, state in
                 Self.verifiedGracefulQuit(ctx: ctx, instance: inst, state: state)
+            } ?? []
+            if !ipcDrained || !autoDrained || !uiDrained {
+                NSLog("Piply shutdown drain incomplete: ipc=%d auto=%d ui=%d", ipcDrained, autoDrained, uiDrained)
+            }
+            for item in residuals {
+                NSLog("Piply shutdown residual: %@", item)
             }
             lock?.release()
             DispatchQueue.main.async {
                 NSApp.reply(toApplicationShouldTerminate: true)
             }
         }
-        return .terminateLater
     }
 
-    private func freshRunningCount() -> Int {
+    nonisolated private static func countRunningInstances(
+        paths: ConfigPaths?,
+        supervisor: InstanceSupervisor?
+    ) -> Int {
         guard let sup = supervisor, let paths else { return 0 }
         let defs = (try? InstanceStore(paths: paths).list()) ?? []
         return defs.filter { sup.snapshot(instance: $0).observedState == .running }.count

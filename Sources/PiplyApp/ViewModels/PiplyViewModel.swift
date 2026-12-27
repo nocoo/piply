@@ -46,9 +46,52 @@ struct StaticRefreshPayload: Sendable {
     let configError: String?
     let plugins: [LoadedPlugin]
     let pluginDiagnostics: [PluginDiscoveryDiagnostic]
+    let instancesRevision: Int
     let snapshots: [InstanceRuntimeSnapshot]
     let capabilities: [String: [CapabilityAvailability]]
     let envDiagnostics: EnvironmentDiagnosticsSnapshot
+}
+
+/// Thread-safe gate tracking UI visibility epoch & shutdown admission for background worker cancellation (P2-04/R2-P1-06).
+final class UIWorkerGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var epoch = 0
+    private var visible = false
+    private var frozen = false
+    private let workGroup = DispatchGroup()
+
+    func updateVisibility(visible: Bool) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        self.visible = visible
+        epoch &+= 1
+        return epoch
+    }
+
+    func isValid(epoch expected: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return visible && epoch == expected && !frozen
+    }
+
+    func setFrozen(_ value: Bool) {
+        lock.lock()
+        frozen = value
+        lock.unlock()
+    }
+
+    func isFrozen() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return frozen
+    }
+
+    func enterWork() { workGroup.enter() }
+    func leaveWork() { workGroup.leave() }
+
+    func drainWork(timeoutSec: Double) -> Bool {
+        workGroup.wait(timeout: .now() + max(0.1, timeoutSec)) == .success
+    }
 }
 
 @Observable
@@ -63,8 +106,11 @@ final class PiplyViewModel {
     let inspector: any ProcessInspecting
     let verifier: SOCKS5Verifier
     let workQueue = DispatchQueue(label: "ai.hexly.piply.ui.work", qos: .userInitiated)
+    let telemetryQueue = DispatchQueue(label: "ai.hexly.piply.ui.telemetry", qos: .utility)
+    let workerGate = UIWorkerGate()
 
     var snapshots: [InstanceRuntimeSnapshot] = []
+    var instancesRevision = 0
     var plugins: [LoadedPlugin] = []
     var pluginDiagnostics: [PluginDiscoveryDiagnostic] = []
     var config = PiplyConfig()
@@ -107,7 +153,15 @@ final class PiplyViewModel {
         self.inspector = insp
         self.capabilityEngine = CapabilityEngine(prover: DarwinPeerIdentityProver(inspector: insp))
         self.verifier = SOCKS5Verifier(ownershipChecker: insp)
-        self.envDiagnostics = EnvironmentDiagnosticsSnapshot.inspect(paths: paths)
+        self.envDiagnostics = EnvironmentDiagnosticsSnapshot.placeholder(paths: paths)
+    }
+
+    func setAdmissionFrozen(_ frozen: Bool) {
+        workerGate.setFrozen(frozen)
+    }
+
+    nonisolated func drainPendingWork(timeoutSec: Double = 4.0) -> Bool {
+        workerGate.drainWork(timeoutSec: timeoutSec)
     }
 
     var runningCount: Int {
@@ -177,11 +231,17 @@ final class PiplyViewModel {
     }
 
     func runOnWorkQueue(_ block: @escaping @Sendable () -> Void) {
-        workQueue.async(execute: block)
+        let gate = workerGate
+        guard !gate.isFrozen() else { return }
+        gate.enterWork()
+        workQueue.async {
+            defer { gate.leaveWork() }
+            block()
+        }
     }
 
     func updateOnDemandPolling() {
-        visibilityEpoch &+= 1
+        visibilityEpoch = workerGate.updateVisibility(visible: isUIVisible)
         refreshTask?.cancel()
         refreshTask = nil
         if isUIVisible {
@@ -201,6 +261,7 @@ final class PiplyViewModel {
             flowsByInstance.removeAll()
             flowsErrorByInstance.removeAll()
             logsByInstance.removeAll()
+            pluginDoctorByPlugin.removeAll()
         }
     }
 }
@@ -211,6 +272,7 @@ private extension PiplyViewModel {
         if let cfgErr = payload.configError { errorNotice = cfgErr }
         plugins = payload.plugins
         pluginDiagnostics = payload.pluginDiagnostics
+        instancesRevision = payload.instancesRevision
         snapshots = payload.snapshots
         capabilitiesByInstance = payload.capabilities
         envDiagnostics = payload.envDiagnostics
@@ -227,14 +289,18 @@ private extension PiplyViewModel {
         let currentPlugins = Dictionary(uniqueKeysWithValues: plugins.map { ($0.manifest.id, $0) })
         let engine = capabilityEngine
         let sup = supervisor
+        let gate = workerGate
+        let queue = telemetryQueue
         let captured = await withCheckedContinuation { continuation in
-            workQueue.async {
+            queue.async {
                 var nextTelemetry: [String: InstanceTelemetryState] = [:]
                 for snap in currentSnaps where snap.observedState == .running {
+                    guard gate.isValid(epoch: expectedEpoch) else { break }
                     guard let plugin = currentPlugins[snap.instance.pluginId] else { continue }
                     let pinned = try? sup.readPidState(instanceId: snap.instance.id)
                     var state = InstanceTelemetryState()
                     if plugin.manifest.operation(id: "telemetry.metrics")?.effectClass == .passiveRead {
+                        guard gate.isValid(epoch: expectedEpoch) else { break }
                         state.metrics = try? engine.invoke(
                             plugin: plugin,
                             instance: snap.instance,
@@ -245,6 +311,7 @@ private extension PiplyViewModel {
                         )
                     }
                     if plugin.manifest.operation(id: "telemetry.status")?.effectClass == .passiveRead {
+                        guard gate.isValid(epoch: expectedEpoch) else { break }
                         state.status = try? engine.invoke(
                             plugin: plugin,
                             instance: snap.instance,
@@ -282,7 +349,8 @@ private extension PiplyViewModel {
         let discoveredPlugins = discovery?.plugins ?? []
         let discoveredDiagnostics = discovery?.diagnostics ?? []
         let pluginsById = Dictionary(uniqueKeysWithValues: discoveredPlugins.map { ($0.manifest.id, $0) })
-        let defs = (try? deps.instanceStore.list()) ?? []
+        let regFile = (try? deps.instanceStore.loadFile()) ?? InstanceRegistryFile()
+        let defs = regFile.instances
         let snaps = defs.map { deps.supervisor.snapshot(instance: $0, plugin: pluginsById[$0.pluginId]) }
         var capMap: [String: [CapabilityAvailability]] = [:]
         for snap in snaps {
@@ -303,6 +371,7 @@ private extension PiplyViewModel {
             configError: configError,
             plugins: discoveredPlugins,
             pluginDiagnostics: discoveredDiagnostics,
+            instancesRevision: regFile.revision,
             snapshots: snaps,
             capabilities: capMap,
             envDiagnostics: EnvironmentDiagnosticsSnapshot.inspect(paths: deps.paths)

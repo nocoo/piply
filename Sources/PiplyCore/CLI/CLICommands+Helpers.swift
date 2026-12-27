@@ -1,55 +1,111 @@
 import Foundation
 
 extension CLICommands {
+    /// Streams complete newline-terminated log lines immediately while retaining incomplete trailing lines
+    /// and split multi-byte UTF-8 sequences in `carryover` across reads and handling rotation/truncation (P2-15).
     static func followLogs(
         logURL: URL,
-        maxLines: Int,
         redactor: LogRedactor,
-        parsed: ParsedCLIArgs
+        parsed: ParsedCLIArgs,
+        onStreamLine: (@Sendable (String) -> Void)? = nil
     ) throws -> CLIExecutionResult {
-        var maxEvents = 50
-        if let configured = try parsed.parsePositiveIntFlag("--max-events", min: 1, max: 1000) {
-            maxEvents = configured
-        }
-        var timeoutSec = 3
-        if let configured = try parsed.parsePositiveIntFlag("--timeout", min: 1, max: 60) {
-            timeoutSec = configured
-        }
+        let maxEvents = (try parsed.parsePositiveIntFlag("--max-events", min: 1, max: 1000)) ?? 50
+        let timeoutSec = (try parsed.parsePositiveIntFlag("--timeout", min: 1, max: 60)) ?? 3
         let deadline = Date().addingTimeInterval(Double(timeoutSec))
         var emitted: [String] = []
+        var emittedCount = 0
         var offset: UInt64 = 0
         var lastInode: UInt64?
+        var carryover = Data()
 
-        while emitted.count < maxEvents && Date() < deadline {
-            let snap = try LogSinkManager.readTail(
+        while emittedCount < maxEvents && Date() < deadline {
+            let chunk = readIncrementalChunk(
                 logURL: logURL,
-                maxLines: maxLines,
-                maxBytes: 65_536,
-                redactor: redactor,
-                minOffset: offset,
-                expectedInode: lastInode
+                offset: &offset,
+                lastInode: &lastInode,
+                carryover: &carryover
             )
-            if snap.fileInode != 0 { lastInode = snap.fileInode }
-            if snap.nextOffset != offset || !snap.lines.isEmpty {
-                offset = snap.nextOffset
-                for line in snap.lines where emitted.count < maxEvents {
-                    if parsed.jsonOutput {
-                        let ev: [String: JSONValue] = [
-                            "line": .string(line),
-                            "offset": .uint(offset),
-                            "inode": .uint(snap.fileInode)
-                        ]
-                        emitted.append(CLIFormatter.encodeJSON(CLIEnvelope(ok: true, command: "logs", data: ev)))
+            if !chunk.isEmpty {
+                carryover.append(chunk)
+                let lines = extractCompleteLines(from: &carryover)
+                for rawLine in lines where emittedCount < maxEvents {
+                    let clean = redactor.redactAndSanitize(rawLine)
+                    let formatted = formatFollowLine(
+                        clean,
+                        offset: offset,
+                        inode: lastInode ?? 0,
+                        json: parsed.jsonOutput
+                    )
+                    if let onStreamLine {
+                        onStreamLine(formatted)
                     } else {
-                        emitted.append(line)
+                        emitted.append(formatted)
                     }
+                    emittedCount += 1
                 }
             }
-            if emitted.count >= maxEvents { break }
+            if emittedCount >= maxEvents { break }
             Thread.sleep(forTimeInterval: 0.05)
         }
         let out = emitted.isEmpty ? "" : emitted.joined(separator: "\n") + "\n"
         return CLIExecutionResult(exitCode: 0, stdout: out)
+    }
+
+    private static func readIncrementalChunk(
+        logURL: URL,
+        offset: inout UInt64,
+        lastInode: inout UInt64?,
+        carryover: inout Data
+    ) -> Data {
+        guard FileManager.default.fileExists(atPath: logURL.path) else { return Data() }
+        let inode = LogSinkManager.currentInode(at: logURL)
+        guard let handle = try? FileHandle(forReadingFrom: logURL) else { return Data() }
+        defer { try? handle.close() }
+        let fileSize = (try? handle.seekToEnd()) ?? 0
+        let rotated = lastInode != nil && inode != 0 && lastInode != inode
+        if rotated || offset > fileSize {
+            offset = 0
+            carryover.removeAll(keepingCapacity: true)
+        }
+        if inode != 0 { lastInode = inode }
+        guard fileSize > offset else { return Data() }
+        let toRead = Int(min(65_536, fileSize - offset))
+        try? handle.seek(toOffset: offset)
+        let data = (try? handle.read(upToCount: toRead)) ?? Data()
+        offset += UInt64(data.count)
+        return data
+    }
+
+    private static func extractCompleteLines(from carryover: inout Data) -> [String] {
+        var lines: [String] = []
+        while let nlIdx = carryover.firstIndex(of: 0x0A) {
+            var slice = Data(carryover[carryover.startIndex..<nlIdx])
+            carryover.removeSubrange(carryover.startIndex...nlIdx)
+            if slice.last == 0x0D { slice.removeLast() }
+            let text = String(bytes: slice, encoding: .utf8)
+                ?? String(bytes: slice.map { $0 < 0x80 ? $0 : 0x3F }, encoding: .utf8)
+                ?? ""
+            lines.append(text)
+        }
+        if carryover.count > 262_144 {
+            carryover = Data(carryover.suffix(65_536))
+        }
+        return lines
+    }
+
+    private static func formatFollowLine(
+        _ line: String,
+        offset: UInt64,
+        inode: UInt64,
+        json: Bool
+    ) -> String {
+        guard json else { return line }
+        let ev: [String: JSONValue] = [
+            "line": .string(line),
+            "offset": .uint(offset),
+            "inode": .uint(inode)
+        ]
+        return CLIFormatter.encodeJSON(CLIEnvelope(ok: true, command: "logs", data: ev))
     }
 
     static func requireInstance(ctx: CLIContext, parsed: ParsedCLIArgs, index: Int) throws -> InstanceDefinition {

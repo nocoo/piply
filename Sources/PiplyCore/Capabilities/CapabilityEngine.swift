@@ -100,7 +100,8 @@ public struct CapabilityEngine: Sendable {
                 items.append(makeDoctorItem(op.id, status: .timeout, detail: "Doctor wall-clock budget exhausted."))
                 continue
             }
-            let opBudget = min(op.timeoutMs ?? 2000, remainingMs)
+            let opTimeout = op.timeoutMs ?? 2000
+            let opBudget = min(opTimeout, remainingMs)
             let item = evaluatePassiveDoctorOp(
                 plugin: plugin,
                 instance: instance,
@@ -108,8 +109,9 @@ public struct CapabilityEngine: Sendable {
                 pinnedState: pinnedState,
                 timeoutMs: opBudget
             )
-            // Recheck wall deadline after EVERY op, including a late successful final call (P2-07).
-            if DispatchTime.now().uptimeNanoseconds >= deadlineNs {
+            // Recheck wall deadline after EVERY op, including sub-ms truncation timeouts and late final calls (P2-07).
+            if DispatchTime.now().uptimeNanoseconds >= deadlineNs
+                || (item.status == .timeout && remainingMs <= opTimeout) {
                 exhausted = true
             }
             items.append(item)

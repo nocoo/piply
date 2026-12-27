@@ -83,6 +83,7 @@ extension PiplyViewModel {
     func saveInstance(
         _ definition: InstanceDefinition,
         isNew: Bool,
+        expectedRevision: Int? = nil,
         completion: @escaping @MainActor (Result<Void, PiplyError>) -> Void
     ) {
         let store = instanceStore
@@ -100,8 +101,10 @@ extension PiplyViewModel {
                 }
                 if isNew {
                     try store.create(definition)
+                } else if let expectedRevision {
+                    _ = try store.updateIfRevision(definition, expectedRevision: expectedRevision)
                 } else {
-                    try store.upsert(definition)
+                    throw PiplyError(code: .requestConflict, message: "Missing registry revision for instance edit.")
                 }
                 result = .success(())
             } catch let err as PiplyError {
@@ -144,7 +147,7 @@ extension PiplyViewModel {
         let verifier = self.verifier
         let opts = SOCKS5ProbeOptions(timeoutMs: config.probeTimeoutMs)
         let epoch = visibilityEpoch
-        let queue = workQueue
+        let queue = telemetryQueue
         detailTasks["probe-\(id)"]?.cancel()
         detailTasks["probe-\(id)"] = Task { [weak self] in
             let report = await withCheckedContinuation { cont in
@@ -158,7 +161,7 @@ extension PiplyViewModel {
             }
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                guard let self, self.visibilityEpoch == epoch else { return }
+                guard let self, self.isUIVisible, self.visibilityEpoch == epoch else { return }
                 self.probeReports[id] = report
             }
         }

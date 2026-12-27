@@ -224,8 +224,14 @@ public final class InstanceSupervisor: @unchecked Sendable {
         gracefulControlQuit: ((InstanceDefinition, RuntimePidState) -> Bool)? = nil
     ) -> [String] {
         beginShutdown()
-        let instances = (try? instanceStore.list()) ?? []
         var residuals: [String] = []
+        let instances: [InstanceDefinition]
+        do {
+            instances = try instanceStore.list()
+        } catch {
+            residuals.append("instances.list: \(error)")
+            return residuals
+        }
         if policy == .stop || policy == .ask {
             for inst in instances {
                 do {

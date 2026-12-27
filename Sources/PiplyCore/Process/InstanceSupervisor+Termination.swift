@@ -375,7 +375,7 @@ extension InstanceSupervisor {
         try AtomicFileWriter.writePrivate(data, to: paths.pidStateURL(for: state.instanceId))
     }
 
-    func beginShutdown() {
+    public func beginShutdown() {
         stateLock.lock()
         shuttingDown = true
         for id in Set(retryTimers.keys).union(retryEpochs.keys) {

@@ -43,10 +43,16 @@ final class IPCHardeningTests: XCTestCase {
         XCTAssertEqual(enteredSlow.wait(timeout: .now() + 2), .success)
 
         for idx in 0..<150 {
-            let readReq = ControlRPCRequest(requestId: "rd-\(idx)", command: "ls", arguments: [])
-            XCTAssertEqual(try client.send(request: readReq, socketURL: paths.socketURL, timeoutSec: 2.0).exitCode, 0)
+            let cachedReq = ControlRPCRequest(
+                requestId: "rd-\(idx)",
+                command: "ls",
+                arguments: [],
+                explicitRequestId: true
+            )
+            XCTAssertEqual(try client.send(request: cachedReq, socketURL: paths.socketURL, timeoutSec: 2.0).exitCode, 0)
         }
-        XCTAssertEqual(server.retainedCacheBytes, 0)
+        XCTAssertGreaterThan(server.retainedCacheBytes, 0)
+        XCTAssertLessThanOrEqual(server.retainedCacheBytes, 256 * 1024)
 
         let dupResp = try client.send(
             request: ControlRPCRequest(requestId: "slow-1", command: "start", arguments: ["slow"]),

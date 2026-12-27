@@ -158,9 +158,7 @@ struct SettingsPageView: View {
                             selection: Binding(
                                 get: { viewModel.config.quitPolicy },
                                 set: { next in
-                                    var cfg = viewModel.config
-                                    cfg.quitPolicy = next
-                                    viewModel.saveConfig(cfg)
+                                    viewModel.updateConfig { $0.quitPolicy = next }
                                 }
                             ),
                             compact: true
@@ -175,9 +173,9 @@ struct SettingsPageView: View {
                             range: 1024...65000,
                             step: 10
                         ) { next in
-                            var cfg = viewModel.config
-                            cfg.portPool.startPort = min(next, cfg.portPool.endPort)
-                            viewModel.saveConfig(cfg)
+                            viewModel.updateConfig { cfg in
+                                cfg.portPool.startPort = min(next, cfg.portPool.endPort)
+                            }
                         }
                     }
                     Divider().opacity(0.4)

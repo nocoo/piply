@@ -13,6 +13,7 @@ struct InstanceEditorSheet: View {
     @State private var configMode: String
     @State private var externalPath: String
     @State private var variableValues: [String: String]
+    @State private var editedVariableNames: Set<String> = []
     @State private var socksEndpoint: String
     @State private var metricsEndpoint: String
     @State private var controlEndpoint: String
@@ -167,7 +168,10 @@ struct InstanceEditorSheet: View {
                         variable.defaultValue ?? variable.type.rawValue,
                         text: Binding(
                             get: { variableValues[variable.name] ?? "" },
-                            set: { variableValues[variable.name] = $0 }
+                            set: {
+                                variableValues[variable.name] = $0
+                                editedVariableNames.insert(variable.name)
+                            }
                         )
                     )
                     .piplyField()
@@ -279,14 +283,24 @@ struct InstanceEditorSheet: View {
     private func validatedUserVariables() throws -> [String: String] {
         var result = variableValues
         for variable in editableVariables {
-            let val = (result[variable.name] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if val.isEmpty {
+            let raw = result[variable.name] ?? ""
+            let effective: String
+            if !editedVariableNames.contains(variable.name) {
+                // Preserve exact unedited values verbatim without trimming (P1-09).
+                effective = raw
+            } else if variable.type == .string {
+                effective = raw
+            } else {
+                effective = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if effective.isEmpty {
                 if variable.required == true {
                     throw PiplyError(code: .invalidArgs, message: "Required parameter '\(variable.name)' is missing.")
                 }
                 result.removeValue(forKey: variable.name)
             } else {
-                result[variable.name] = val
+                try TemplateRenderer.validateVariable(effective, definition: variable)
+                result[variable.name] = effective
             }
         }
         return result

@@ -5,6 +5,7 @@ struct InstancesPageView: View {
     @Bindable var viewModel: PiplyViewModel
     @State private var showEditor = false
     @State private var editingInstance: InstanceDefinition?
+    @State private var editingRevision: Int?
     @State private var cutPattern = ""
     @State private var pendingRemoveInstanceId: String?
 
@@ -26,7 +27,7 @@ struct InstancesPageView: View {
                 plugins: viewModel.plugins,
                 existing: editingInstance,
                 onSave: { def, isNew, done in
-                    viewModel.saveInstance(def, isNew: isNew) { result in
+                    viewModel.saveInstance(def, isNew: isNew, expectedRevision: editingRevision) { result in
                         done(result)
                         if case .success = result {
                             showEditor = false
@@ -96,6 +97,7 @@ struct InstancesPageView: View {
             viewModel.pendingAddInstanceEditor = false
             if !viewModel.plugins.isEmpty {
                 editingInstance = nil
+                editingRevision = nil
                 showEditor = true
             }
         }
@@ -120,6 +122,7 @@ struct InstancesPageView: View {
                 Spacer()
                 Button("Add") {
                     editingInstance = nil
+                    editingRevision = nil
                     showEditor = true
                 }
                 .buttonStyle(PiplyButtonStyle(role: .primary, compact: true))
@@ -188,6 +191,7 @@ struct InstancesPageView: View {
                     .font(PiplyTheme.heading)
                 Button("Add Instance") {
                     editingInstance = nil
+                    editingRevision = nil
                     showEditor = true
                 }
                 .buttonStyle(PiplyButtonStyle(role: .primary))
@@ -221,6 +225,7 @@ struct InstancesPageView: View {
             .disabled(busy)
             Button("Edit") {
                 editingInstance = snap.instance
+                editingRevision = viewModel.instancesRevision
                 showEditor = true
             }
             .buttonStyle(PiplyButtonStyle(role: .secondary, compact: true))

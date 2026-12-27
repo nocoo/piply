@@ -147,11 +147,23 @@ enum CLICapabilityCommands {
     static func handlePlugin(ctx: CLIContext, parsed: ParsedCLIArgs) throws -> CLIExecutionResult {
         let sub = parsed.positionals.count > 1 ? parsed.positionals[1] : ""
         switch sub {
-        case "list": return try listPlugins(ctx: ctx, parsed: parsed)
-        case "show": return try showPlugin(ctx: ctx, parsed: parsed)
-        case "validate": return try validatePlugin(ctx: ctx, parsed: parsed)
-        case "trust": return try trustPlugin(ctx: ctx, parsed: parsed)
-        case "doctor": return try doctorPlugin(ctx: ctx, parsed: parsed)
+        case "list":
+            try parsed.validateGrammar(minPositionals: 2, maxPositionals: 2)
+            return try listPlugins(ctx: ctx, parsed: parsed)
+        case "show":
+            try parsed.validateGrammar(minPositionals: 3, maxPositionals: 3)
+            return try showPlugin(ctx: ctx, parsed: parsed)
+        case "validate":
+            try parsed.validateGrammar(minPositionals: 3, maxPositionals: 3)
+            return try validatePlugin(ctx: ctx, parsed: parsed)
+        case "trust":
+            try parsed.validateGrammar(
+                allowedValueFlags: ["--executable"], allowedBoolFlags: ["--yes"], minPositionals: 3, maxPositionals: 3
+            )
+            return try trustPlugin(ctx: ctx, parsed: parsed)
+        case "doctor":
+            try parsed.validateGrammar(allowedValueFlags: ["--instance"], minPositionals: 3, maxPositionals: 3)
+            return try doctorPlugin(ctx: ctx, parsed: parsed)
         default: throw PiplyError(code: .invalidArgs, message: "Unknown plugin subcommand '\(sub)'.")
         }
     }
@@ -159,10 +171,18 @@ enum CLICapabilityCommands {
     static func handleConfig(ctx: CLIContext, parsed: ParsedCLIArgs) throws -> CLIExecutionResult {
         let sub = parsed.positionals.count > 1 ? parsed.positionals[1] : "show"
         switch sub {
-        case "path": return configPath(ctx: ctx, parsed: parsed)
-        case "show": return try configShow(ctx: ctx, parsed: parsed)
-        case "get": return try configGet(ctx: ctx, parsed: parsed)
-        case "set": return try configSet(ctx: ctx, parsed: parsed)
+        case "path":
+            try parsed.validateGrammar(minPositionals: 2, maxPositionals: 2)
+            return configPath(ctx: ctx, parsed: parsed)
+        case "show":
+            try parsed.validateGrammar(minPositionals: 1, maxPositionals: 2)
+            return try configShow(ctx: ctx, parsed: parsed)
+        case "get":
+            try parsed.validateGrammar(minPositionals: 3, maxPositionals: 3)
+            return try configGet(ctx: ctx, parsed: parsed)
+        case "set":
+            try parsed.validateGrammar(minPositionals: 4, maxPositionals: 4)
+            return try configSet(ctx: ctx, parsed: parsed)
         default: throw PiplyError(code: .invalidArgs, message: "Unknown config subcommand '\(sub)'.")
         }
     }
@@ -179,6 +199,7 @@ enum CLICapabilityCommands {
             socketPathValid: envDiag.socketPathValid,
             socketExists: envDiag.socketExists,
             onlineOwnerReachable: envDiag.onlineOwnerReachable,
+            cliSymlinkStatus: envDiag.cliSymlinkStatus,
             pluginCount: plugins.count,
             instanceCount: instances.count
         )
@@ -188,7 +209,8 @@ enum CLICapabilityCommands {
         return CLIExecutionResult(
             exitCode: 0,
             stdout: "piply \(report.version) root=\(report.configRoot) mode=\(report.rootDirectoryMode) "
-                + "plugins=\(report.pluginCount) online=\(report.onlineOwnerReachable)\n"
+                + "cliLink=\(report.cliSymlinkStatus) plugins=\(report.pluginCount) "
+                + "online=\(report.onlineOwnerReachable)\n"
         )
     }
 

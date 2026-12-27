@@ -93,10 +93,59 @@ public struct ParsedCLIArgs: Sendable, Equatable {
         return val
     }
 
-    public func rejectAmbiguousAllWithId(idIndex: Int = 1) throws {
-        if hasFlag("--all") && positionals.count > idIndex {
+    public func validateGrammar(
+        allowedValueFlags: Set<String> = [],
+        allowedBoolFlags: Set<String> = [],
+        minPositionals: Int = 1,
+        maxPositionals: Int? = nil
+    ) throws {
+        for flag in flags.keys.sorted() where !allowedValueFlags.contains(flag) {
+            throw PiplyError(code: .invalidArgs, message: "Flag '\(flag)' is not valid for this command.")
+        }
+        for flag in boolFlags.sorted() where !allowedBoolFlags.contains(flag) {
+            throw PiplyError(code: .invalidArgs, message: "Flag '\(flag)' is not valid for this command.")
+        }
+        if positionals.count < minPositionals {
+            throw PiplyError(code: .invalidArgs, message: "Missing required positional argument.")
+        }
+        if let maxPositionals, positionals.count > maxPositionals {
+            let extra = positionals[maxPositionals]
+            throw PiplyError(code: .invalidArgs, message: "Unexpected extra positional argument '\(extra)'.")
+        }
+    }
+
+    public func validateSingleOrAllTarget(idIndex: Int = 1) throws {
+        let hasAll = hasFlag("--all")
+        let hasId = positionals.count > idIndex
+        if hasAll && hasId {
             throw PiplyError(code: .invalidArgs, message: "Cannot combine an explicit instance ID with --all.")
         }
+        if !hasAll && !hasId {
+            throw PiplyError(code: .invalidArgs, message: "Specify either <instance-id> or --all.")
+        }
+    }
+}
+
+/// Single parsed classifier shared by CLIRouter and ControlSocketServer so preceding global flags never bypass guards.
+public enum CLICommandClassifier {
+    private static let mutatingTopLevel: Set<String> = [
+        "start", "stop", "restart", "add", "set", "rm", "switch", "cut-flows"
+    ]
+
+    public static func isMutating(command: String, parsed: ParsedCLIArgs) -> Bool {
+        if mutatingTopLevel.contains(command) { return true }
+        let sub = parsed.positionals.count > 1 ? parsed.positionals[1] : ""
+        if command == "plugin" && sub == "trust" { return true }
+        if command == "config" && sub == "set" { return true }
+        return false
+    }
+
+    public static func isMutatingRPC(command: String, arguments: [String]) -> Bool {
+        if mutatingTopLevel.contains(command) { return true }
+        if let parsed = try? CLIArgParser.parse([command] + arguments) {
+            return isMutating(command: command, parsed: parsed)
+        }
+        return command == "plugin" || command == "config"
     }
 }
 

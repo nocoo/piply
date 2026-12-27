@@ -41,6 +41,10 @@ public enum TemplateRenderer {
         }
     }
 
+    public static func validateVariable(_ value: String, definition: TemplateVariable) throws {
+        try validateValue(value, for: definition)
+    }
+
     private static func resolveVariables(
         definitions: [TemplateVariable],
         values: [String: String]

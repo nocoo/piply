@@ -195,11 +195,16 @@ extension PiplyViewModel {
         }
         let engine = capabilityEngine
         let sup = supervisor
-        runOnWorkQueue { [weak self] in
+        let epoch = visibilityEpoch
+        let gate = workerGate
+        let queue = telemetryQueue
+        queue.async { [weak self] in
+            guard gate.isValid(epoch: epoch) else { return }
             let pinned = try? sup.readPidState(instanceId: inst.id)
             let rep = engine.runPassiveDoctor(plugin: plugin, instance: inst, pinnedState: pinned, budgetSec: 9.0)
             Task { @MainActor in
-                self?.pluginDoctorByPlugin[pluginId] = rep
+                guard let self, self.isUIVisible, self.visibilityEpoch == epoch else { return }
+                self.pluginDoctorByPlugin[pluginId] = rep
             }
         }
     }
@@ -213,10 +218,12 @@ extension PiplyViewModel {
         }
     }
 
-    func saveConfig(_ updated: PiplyConfig) {
+    func updateConfig(_ mutate: @escaping @Sendable (inout PiplyConfig) -> Void) {
         let store = configStore
         runAsyncBatchAction(okMessage: "Saved settings") { _, _, _, _ in
-            try store.save(updated)
+            _ = try store.modify { cfg in
+                mutate(&cfg)
+            }
         }
     }
 
@@ -224,9 +231,7 @@ extension PiplyViewModel {
         switch LoginItemService.shared.apply(enabled: enabled) {
         case let .success(status):
             loginStatus = status
-            var next = config
-            next.launchAtLogin = enabled
-            saveConfig(next)
+            updateConfig { $0.launchAtLogin = enabled }
         case let .failure(err):
             errorNotice = err.message
         }

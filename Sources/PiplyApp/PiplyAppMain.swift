@@ -60,8 +60,13 @@ struct PiplyAppMain {
             termSrc.cancel()
             intSrc.cancel()
 
-            shutdownHeadlessOwner(paths: paths, ownerCtx: ownerCtx, server: server, supervisor: supervisor)
-            return 0
+            let shutdownOK = shutdownHeadlessOwner(
+                paths: paths,
+                ownerCtx: ownerCtx,
+                server: server,
+                supervisor: supervisor
+            )
+            return shutdownOK ? 0 : 1
         } catch {
             FileHandle.standardError.write(Data("\(error)\n".utf8))
             return 1
@@ -95,11 +100,14 @@ struct PiplyAppMain {
         ownerCtx: CLIContext,
         server: ControlSocketServer,
         supervisor: InstanceSupervisor
-    ) {
-        // Stop admission & drain in-flight RPCs BEFORE sweeping managed children (P1-08).
-        _ = server.beginShutdownAndDrain(timeoutSec: 4.0)
-        let policy = (try? ConfigStore(paths: paths).load().quitPolicy) ?? .stop
-        supervisor.shutdownAll(policy: policy) { inst, state in
+    ) -> Bool {
+        // Freeze new mutations, drain accepted IPC workers, invalidate pending reservations, then sweep (R2-P1-06).
+        let drained = server.beginShutdownAndDrain(timeoutSec: 4.0)
+        supervisor.beginShutdown()
+        let rawPolicy = (try? ConfigStore(paths: paths).load().quitPolicy) ?? .stop
+        // Non-interactive headless owner explicitly resolves `.ask` to `.stop`.
+        let effectivePolicy: QuitPolicy = rawPolicy == .ask ? .stop : rawPolicy
+        let residuals = supervisor.shutdownAll(policy: effectivePolicy) { inst, state in
             guard let plugin = try? ownerCtx.registry.loadPlugin(id: inst.pluginId),
                   let opId = plugin.manifest.runtime.gracefulShutdown?.preferOperation,
                   let ident = state.identity else {
@@ -115,5 +123,12 @@ struct PiplyAppMain {
             )
             return res?.outcome == .applied
         }
+        if !drained {
+            FileHandle.standardError.write(Data("warning: headless IPC drain timed out before shutdown\n".utf8))
+        }
+        for residual in residuals {
+            FileHandle.standardError.write(Data("shutdown residual: \(residual)\n".utf8))
+        }
+        return drained && residuals.isEmpty
     }
 }

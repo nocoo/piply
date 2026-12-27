@@ -2,15 +2,13 @@ import Darwin
 import Foundation
 
 public enum CLIRouter {
-    private static let mutatingCommands: Set<String> = [
-        "start", "stop", "restart", "add", "set", "rm", "switch", "cut-flows"
-    ]
-
     public static func runMain(
         arguments: [String],
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> Int32 {
-        let result = execute(arguments: arguments, environment: environment)
+        let result = execute(arguments: arguments, environment: environment) { line in
+            FileHandle.standardOutput.write(Data((line + "\n").utf8))
+        }
         if !result.stdout.isEmpty {
             FileHandle.standardOutput.write(Data(result.stdout.utf8))
         }
@@ -24,7 +22,8 @@ public enum CLIRouter {
         arguments: [String],
         environment: [String: String] = ProcessInfo.processInfo.environment,
         isOwnerServer: Bool = false,
-        ownerContext: CLIContext? = nil
+        ownerContext: CLIContext? = nil,
+        onStreamLine: (@Sendable (String) -> Void)? = nil
     ) -> CLIExecutionResult {
         let parsed: ParsedCLIArgs
         do {
@@ -59,7 +58,13 @@ public enum CLIRouter {
                     return remote
                 }
             }
-            return try executeLocally(paths: paths, command: cmd, parsed: parsed, isOwnerServer: isOwnerServer)
+            return try executeLocally(
+                paths: paths,
+                command: cmd,
+                parsed: parsed,
+                isOwnerServer: isOwnerServer,
+                onStreamLine: onStreamLine
+            )
         } catch let err as PiplyError {
             return CLIFormatter.errorResult(command: cmd, error: err, jsonOutput: parsed.jsonOutput)
         } catch {
@@ -179,28 +184,22 @@ private extension CLIRouter {
     }
 
     static func requiresOwnerLock(command: String, parsed: ParsedCLIArgs) -> Bool {
-        if mutatingCommands.contains(command) { return true }
-        if command == "plugin" && parsed.positionals.count > 1 && parsed.positionals[1] == "trust" {
-            return true
-        }
-        if command == "config" && parsed.positionals.count > 1 && parsed.positionals[1] == "set" {
-            return true
-        }
-        return false
+        CLICommandClassifier.isMutating(command: command, parsed: parsed)
     }
 
     static func executeLocally(
         paths: ConfigPaths,
         command: String,
         parsed: ParsedCLIArgs,
-        isOwnerServer: Bool
+        isOwnerServer: Bool,
+        onStreamLine: (@Sendable (String) -> Void)? = nil
     ) throws -> CLIExecutionResult {
         var heldLock: FileLock?
         if !isOwnerServer && requiresOwnerLock(command: command, parsed: parsed) {
             heldLock = try acquireOfflineOwnerLock(paths: paths)
         }
         defer { heldLock?.release() }
-        let ctx = CLIContext(paths: paths, ownerTag: isOwnerServer ? "app" : "cli")
+        let ctx = CLIContext(paths: paths, ownerTag: isOwnerServer ? "app" : "cli", onStreamLine: onStreamLine)
         return try dispatchCommand(ctx: ctx, command: command, parsed: parsed)
     }
 
@@ -244,6 +243,56 @@ private extension CLIRouter {
         "request-status": CLICapabilityCommands.queryRequestStatus
     ]
 
+    struct CommandGrammar {
+        let valueFlags: Set<String>
+        let boolFlags: Set<String>
+        let minPos: Int
+        let maxPos: Int?
+    }
+
+    static let commandGrammars: [String: CommandGrammar] = [
+        "ls": CommandGrammar(valueFlags: [], boolFlags: [], minPos: 1, maxPos: 1),
+        "inspect": CommandGrammar(valueFlags: [], boolFlags: ["--raw"], minPos: 2, maxPos: 2),
+        "start": CommandGrammar(valueFlags: [], boolFlags: ["--all"], minPos: 1, maxPos: 2),
+        "stop": CommandGrammar(valueFlags: ["--timeout"], boolFlags: ["--all"], minPos: 1, maxPos: 2),
+        "restart": CommandGrammar(valueFlags: ["--timeout"], boolFlags: [], minPos: 2, maxPos: 2),
+        "add": CommandGrammar(
+            valueFlags: [
+                "--id", "--plugin", "--config-mode", "--name", "--config-file",
+                "--var", "--arg", "--socks", "--metrics", "--control", "--bind-policy", "--executable"
+            ],
+            boolFlags: ["--auto-start"],
+            minPos: 1,
+            maxPos: 1
+        ),
+        "set": CommandGrammar(
+            valueFlags: ["--name", "--socks", "--metrics", "--control", "--bind-policy", "--executable"],
+            boolFlags: ["--auto-start"],
+            minPos: 2,
+            maxPos: 2
+        ),
+        "rm": CommandGrammar(valueFlags: [], boolFlags: ["--yes"], minPos: 2, maxPos: 2),
+        "probe": CommandGrammar(
+            valueFlags: ["--timeout", "--connect-target", "--echo-target"],
+            boolFlags: ["--all"],
+            minPos: 1,
+            maxPos: 2
+        ),
+        "logs": CommandGrammar(
+            valueFlags: ["-n", "--lines", "--max-events", "--timeout"],
+            boolFlags: ["-f", "--follow"],
+            minPos: 2,
+            maxPos: 2
+        ),
+        "exits": CommandGrammar(valueFlags: [], boolFlags: [], minPos: 2, maxPos: 2),
+        "switch": CommandGrammar(valueFlags: [], boolFlags: ["--yes"], minPos: 3, maxPos: 3),
+        "flows": CommandGrammar(valueFlags: [], boolFlags: [], minPos: 2, maxPos: 2),
+        "cut-flows": CommandGrammar(valueFlags: ["--name"], boolFlags: ["--yes"], minPos: 2, maxPos: 2),
+        "probe-targets": CommandGrammar(valueFlags: [], boolFlags: [], minPos: 2, maxPos: 2),
+        "doctor": CommandGrammar(valueFlags: [], boolFlags: [], minPos: 1, maxPos: 1),
+        "request-status": CommandGrammar(valueFlags: [], boolFlags: [], minPos: 2, maxPos: 2)
+    ]
+
     static func dispatchCommand(
         ctx: CLIContext,
         command: String,
@@ -251,6 +300,14 @@ private extension CLIRouter {
     ) throws -> CLIExecutionResult {
         guard let handler = commandTable[command] else {
             throw PiplyError(code: .invalidArgs, message: "Unknown command '\(command)'.")
+        }
+        if let grammar = commandGrammars[command] {
+            try parsed.validateGrammar(
+                allowedValueFlags: grammar.valueFlags,
+                allowedBoolFlags: grammar.boolFlags,
+                minPositionals: grammar.minPos,
+                maxPositionals: grammar.maxPos
+            )
         }
         return try handler(ctx, parsed)
     }

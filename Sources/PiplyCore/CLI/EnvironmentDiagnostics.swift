@@ -9,6 +9,54 @@ public struct PluginSummaryItem: Sendable, Codable {
     public let manifestSHA256: String
 }
 
+public enum CLISymlinkObservation: Sendable, Equatable {
+    case missing(targetDir: String)
+    case piplyOwned(path: String, destination: String)
+    case foreignSymlink(path: String, destination: String)
+    case conflictFile(path: String)
+    case conflictDirectory(path: String)
+    case inspectionFailed(path: String, error: String)
+    case isolatedInTestMode
+
+    public var statusCode: String {
+        switch self {
+        case .missing: return "missing"
+        case .piplyOwned: return "linked"
+        case .foreignSymlink: return "conflict_foreign_symlink"
+        case .conflictFile: return "conflict_file"
+        case .conflictDirectory: return "conflict_directory"
+        case .inspectionFailed: return "inspection_failed"
+        case .isolatedInTestMode: return "isolated_test_mode"
+        }
+    }
+
+    public var summaryText: String {
+        switch self {
+        case let .missing(dir):
+            return "Not installed (will link \(dir)/piply)"
+        case let .piplyOwned(path, dest):
+            return "\(path) -> \(dest)"
+        case let .foreignSymlink(path, dest):
+            return "Conflict: external symlink \(path) -> \(dest)"
+        case let .conflictFile(path):
+            return "Conflict: regular file exists at \(path)"
+        case let .conflictDirectory(path):
+            return "Conflict: directory exists at \(path)"
+        case let .inspectionFailed(path, error):
+            return "Unable to inspect \(path): \(error)"
+        case .isolatedInTestMode:
+            return "Isolated (PIPLY_TEST_MODE=1)"
+        }
+    }
+
+    public var canInstallSafely: Bool {
+        switch self {
+        case .missing, .piplyOwned: return true
+        case .foreignSymlink, .conflictFile, .conflictDirectory, .inspectionFailed, .isolatedInTestMode: return false
+        }
+    }
+}
+
 /// Shared live environment diagnostics snapshot used by both CLI `doctor` and UI Diagnostics page (P3-03).
 public struct EnvironmentDiagnosticsSnapshot: Sendable, Codable, Equatable {
     public let configRoot: String
@@ -18,8 +66,26 @@ public struct EnvironmentDiagnosticsSnapshot: Sendable, Codable, Equatable {
     public let socketPathValid: Bool
     public let socketExists: Bool
     public let onlineOwnerReachable: Bool
+    public let cliSymlinkStatus: String
 
-    public static func inspect(paths: ConfigPaths) -> EnvironmentDiagnosticsSnapshot {
+    /// Inert initial placeholder so `@MainActor` UI init never performs blocking disk/socket I/O (P2-03).
+    public static func placeholder(paths: ConfigPaths) -> EnvironmentDiagnosticsSnapshot {
+        EnvironmentDiagnosticsSnapshot(
+            configRoot: paths.rootURL.path,
+            rootDirectoryMode: "pending",
+            rootDirectoryPrivate: false,
+            socketPath: paths.socketURL.path,
+            socketPathValid: true,
+            socketExists: false,
+            onlineOwnerReachable: false,
+            cliSymlinkStatus: paths.isTestMode ? "isolated_test_mode" : "pending"
+        )
+    }
+
+    public static func inspect(
+        paths: ConfigPaths,
+        expectedCLIPath: String? = nil
+    ) -> EnvironmentDiagnosticsSnapshot {
         var info = stat()
         let rootMode: String
         let rootPrivate: Bool
@@ -35,6 +101,16 @@ public struct EnvironmentDiagnosticsSnapshot: Sendable, Codable, Equatable {
         var sinfo = stat()
         let sockExists = lstat(paths.socketURL.path, &sinfo) == 0 && (sinfo.st_mode & S_IFMT) == S_IFSOCK
         let online = sockValid && sockExists && ControlSocketClient().ping(socketURL: paths.socketURL, timeoutSec: 0.3)
+        let linkObs: CLISymlinkObservation
+        if paths.isTestMode {
+            linkObs = .isolatedInTestMode
+        } else {
+            let expected = expectedCLIPath ?? "/Applications/Piply.app/Contents/MacOS/piply"
+            linkObs = inspectCLISymlink(
+                directories: ["/opt/homebrew/bin", "/usr/local/bin"],
+                expectedDestination: expected
+            )
+        }
         return EnvironmentDiagnosticsSnapshot(
             configRoot: paths.rootURL.path,
             rootDirectoryMode: rootMode,
@@ -42,8 +118,57 @@ public struct EnvironmentDiagnosticsSnapshot: Sendable, Codable, Equatable {
             socketPath: paths.socketURL.path,
             socketPathValid: sockValid,
             socketExists: sockExists,
-            onlineOwnerReachable: online
+            onlineOwnerReachable: online,
+            cliSymlinkStatus: linkObs.statusCode
         )
+    }
+
+    /// Inspects candidate directories using parent-relative symlink resolution (never process CWD).
+    public static func inspectCLISymlink(
+        directories: [String],
+        expectedDestination: String
+    ) -> CLISymlinkObservation {
+        for dir in directories {
+            let link = "\(dir)/piply"
+            if let obs = inspectSingleLink(path: link, expectedDestination: expectedDestination) {
+                return obs
+            }
+        }
+        let targetDir = directories.first { FileManager.default.fileExists(atPath: $0) }
+            ?? directories.first ?? "/opt/homebrew/bin"
+        return .missing(targetDir: targetDir)
+    }
+
+    private static func inspectSingleLink(path: String, expectedDestination: String) -> CLISymlinkObservation? {
+        var info = stat()
+        if lstat(path, &info) != 0 {
+            if errno == ENOENT { return nil }
+            return .inspectionFailed(path: path, error: String(cString: strerror(errno)))
+        }
+        let mode = info.st_mode & S_IFMT
+        if mode == S_IFLNK {
+            guard let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: path) else {
+                return .inspectionFailed(path: path, error: "Could not resolve symlink target.")
+            }
+            let linkParent = URL(fileURLWithPath: path).deletingLastPathComponent()
+            if canonicalPath(dest, relativeTo: linkParent) == canonicalPath(expectedDestination, relativeTo: nil) {
+                return .piplyOwned(path: path, destination: dest)
+            }
+            return .foreignSymlink(path: path, destination: dest)
+        }
+        return mode == S_IFDIR ? .conflictDirectory(path: path) : .conflictFile(path: path)
+    }
+
+    private static func canonicalPath(_ path: String, relativeTo base: URL?) -> String {
+        let url: URL
+        if path.hasPrefix("/") || base == nil {
+            url = URL(fileURLWithPath: path)
+        } else if let base {
+            url = URL(fileURLWithPath: path, relativeTo: base)
+        } else {
+            url = URL(fileURLWithPath: path)
+        }
+        return url.standardizedFileURL.resolvingSymlinksInPath().path
     }
 }
 
@@ -55,6 +180,7 @@ public struct DoctorReport: Sendable, Codable {
     public let socketPathValid: Bool
     public let socketExists: Bool
     public let onlineOwnerReachable: Bool
+    public let cliSymlinkStatus: String
     public let pluginCount: Int
     public let instanceCount: Int
 }

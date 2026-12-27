@@ -9,12 +9,14 @@ public struct CLIContext: Sendable {
     public let supervisor: InstanceSupervisor
     public let capabilityEngine: CapabilityEngine
     public let inspector: any ProcessInspecting
+    public let onStreamLine: (@Sendable (String) -> Void)?
 
     public init(
         paths: ConfigPaths,
         ownerTag: String = "cli",
         supervisor: InstanceSupervisor? = nil,
-        inspector: any ProcessInspecting = DarwinProcessInspector()
+        inspector: any ProcessInspecting = DarwinProcessInspector(),
+        onStreamLine: (@Sendable (String) -> Void)? = nil
     ) {
         self.paths = paths
         self.configStore = ConfigStore(paths: paths)
@@ -23,6 +25,7 @@ public struct CLIContext: Sendable {
         let reg = PluginRegistry(paths: paths)
         self.registry = reg
         self.inspector = inspector
+        self.onStreamLine = onStreamLine
         self.supervisor = supervisor ?? InstanceSupervisor(
             paths: paths,
             registry: reg,
@@ -173,7 +176,7 @@ enum CLICommands {
     }
 
     static func startInstances(ctx: CLIContext, parsed: ParsedCLIArgs) throws -> CLIExecutionResult {
-        try parsed.rejectAmbiguousAllWithId()
+        try parsed.validateSingleOrAllTarget()
         if parsed.hasFlag("--all") {
             let instances = try ctx.instanceStore.list()
             var items: [BatchActionItem] = []
@@ -203,7 +206,7 @@ enum CLICommands {
     }
 
     static func stopInstances(ctx: CLIContext, parsed: ParsedCLIArgs) throws -> CLIExecutionResult {
-        try parsed.rejectAmbiguousAllWithId()
+        try parsed.validateSingleOrAllTarget()
         let timeoutSec = try parsed.parsePositiveIntFlag("--timeout", min: 1, max: 120)
         if parsed.hasFlag("--all") {
             let instances = try ctx.instanceStore.list()
@@ -321,7 +324,7 @@ enum CLICommands {
     }
 
     static func probeInstances(ctx: CLIContext, parsed: ParsedCLIArgs) throws -> CLIExecutionResult {
-        try parsed.rejectAmbiguousAllWithId()
+        try parsed.validateSingleOrAllTarget()
         let targets: [InstanceDefinition] = parsed.hasFlag("--all")
             ? try ctx.instanceStore.list()
             : [try requireInstance(ctx: ctx, parsed: parsed, index: 1)]
@@ -379,7 +382,12 @@ enum CLICommands {
         let redactor = LogRedactor(patterns: redactPatterns, signals: logSignals)
         let logURL = ctx.paths.logFileURL(for: inst.id)
         if parsed.hasFlag("-f") || parsed.hasFlag("--follow") {
-            return try followLogs(logURL: logURL, maxLines: maxLines, redactor: redactor, parsed: parsed)
+            return try followLogs(
+                logURL: logURL,
+                redactor: redactor,
+                parsed: parsed,
+                onStreamLine: ctx.onStreamLine
+            )
         }
         let tail = try LogSinkManager.readTail(
             logURL: logURL,
