@@ -309,6 +309,53 @@ final class PluginEngineTests: XCTestCase {
     }
 }
 
+extension PluginEngineTests {
+    func testConfigPreviewExtractsAllowlistedFieldsAndExcludesSecrets() throws {
+        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
+        try paths.ensureDirectories()
+        let reg = PluginRegistry(paths: paths)
+        let yamabiko = try reg.loadPlugin(id: "yamabiko")
+        let tomlURL = root.appendingPathComponent("sample-us1.toml")
+        let sampleToml = """
+        password = "super-secret-value"
+        exits = ["us1=203.0.113.10:443"]
+        active = "us1"
+        transport = "udp"
+        look = "quic"
+        look-name = "example.org"
+        paths = 4
+        [fec]
+        enabled = true
+        [obfs]
+        enabled = false
+        """
+        try AtomicFileWriter.writePrivate(Data(sampleToml.utf8), to: tomlURL)
+        let extInst = InstanceDefinition(
+            id: "y1",
+            name: "Y1",
+            pluginId: "yamabiko",
+            configSource: .externalConfig(ExternalConfigSource(path: tomlURL.path)),
+            socksEndpoint: HostPort(host: "127.0.0.1", port: 47964)
+        )
+        let extPreview = ConfigPreviewExtractor.extract(instance: extInst, plugin: yamabiko)
+        XCTAssertEqual(extPreview.first(where: \.isEndpoint)?.value, "203.0.113.10:443")
+        XCTAssertEqual(extPreview.first { $0.key == "transport" }?.value, "udp")
+        XCTAssertEqual(extPreview.first { $0.key == "fec" }?.value, "true")
+        XCTAssertFalse(extPreview.contains { $0.value.contains("super-secret-value") })
+        let ssh = try reg.loadPlugin(id: "ssh-socks")
+        let kvInst = InstanceDefinition(
+            id: "kv1",
+            name: "KV 1",
+            pluginId: "ssh-socks",
+            configSource: .none(arguments: ["ssh_target": "edge.local", "auth_token": "secret123"]),
+            socksEndpoint: HostPort(host: "127.0.0.1", port: 47963)
+        )
+        let kvPreview = ConfigPreviewExtractor.extract(instance: kvInst, plugin: ssh)
+        XCTAssertEqual(kvPreview.map(\.key), ["ssh_target"])
+        XCTAssertEqual(kvPreview.first?.isEndpoint, true)
+    }
+}
+
 private extension PluginEngineTests {
     static func syntheticManifestJSON(summary: String) -> String {
         """

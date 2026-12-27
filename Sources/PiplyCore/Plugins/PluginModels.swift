@@ -94,6 +94,35 @@ public enum NetworkRecoveryPolicy: String, Sendable, Codable, Equatable {
     case restartImmediately
 }
 
+public struct ConfigPreviewFieldSpec: Sendable, Codable, Equatable {
+    public let key: String
+    public let label: String
+    public let pattern: String
+    public let isEndpoint: Bool?
+
+    public init(key: String, label: String, pattern: String, isEndpoint: Bool? = nil) {
+        self.key = key
+        self.label = label
+        self.pattern = pattern
+        self.isEndpoint = isEndpoint
+    }
+}
+
+public struct ConfigPreviewItem: Sendable, Codable, Equatable, Identifiable {
+    public var id: String { key }
+    public let key: String
+    public let label: String
+    public let value: String
+    public let isEndpoint: Bool
+
+    public init(key: String, label: String, value: String, isEndpoint: Bool = false) {
+        self.key = key
+        self.label = label
+        self.value = value
+        self.isEndpoint = isEndpoint
+    }
+}
+
 public struct PluginRuntimeSpec: Sendable, Codable, Equatable {
     public let args: [String]
     public let configModes: [String]
@@ -106,6 +135,7 @@ public struct PluginRuntimeSpec: Sendable, Codable, Equatable {
     public let logRedactPatterns: [String]?
     public let nonRetryableExitCodes: [Int]?
     public let nonRetryableLogPatterns: [String]?
+    public let configPreview: [ConfigPreviewFieldSpec]?
 }
 
 public struct PluginProxySpec: Sendable, Codable, Equatable {

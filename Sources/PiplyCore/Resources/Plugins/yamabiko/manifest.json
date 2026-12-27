@@ -49,6 +49,18 @@
       "address already in use",
       "missing config",
       "bad config"
+    ],
+    "configPreview": [
+      { "key": "remoteEndpoint", "label": "Remote Server", "pattern": "(?m)^\\s*exits\\s*=\\s*\\[[^\\]]*?\"(?:[^\"=\\s]+?=)?([^\"=\\s,\\]@]+:[0-9]+)\"", "isEndpoint": true },
+      { "key": "active", "label": "Active Exit", "pattern": "(?m)^\\s*active\\s*=\\s*\"([^\"]+)\"" },
+      { "key": "transport", "label": "Transport", "pattern": "(?m)^\\s*transport\\s*=\\s*\"([^\"]+)\"" },
+      { "key": "look", "label": "Wire Profile", "pattern": "(?m)^\\s*look\\s*=\\s*\"([^\"]+)\"" },
+      { "key": "lookName", "label": "SNI Host", "pattern": "(?m)^\\s*look-name\\s*=\\s*\"([^\"]+)\"" },
+      { "key": "paths", "label": "Multipath Count", "pattern": "(?m)^\\s*paths\\s*=\\s*([0-9]+)" },
+      { "key": "window", "label": "Window", "pattern": "(?m)^\\s*window\\s*=\\s*\"([^\"]+)\"" },
+      { "key": "policy", "label": "Policy", "pattern": "(?m)^\\s*policy\\s*=\\s*\"([^\"]+)\"" },
+      { "key": "fec", "label": "FEC", "pattern": "(?ms)\\[fec\\]\\s*enabled\\s*=\\s*(true|false)" },
+      { "key": "obfs", "label": "Frame Padding", "pattern": "(?ms)\\[obfs\\]\\s*enabled\\s*=\\s*(true|false)" }
     ]
   },
   "proxy": {
@@ -95,6 +107,9 @@
         { "key": "bandwidthMbps", "paths": ["btlbw_mbps"], "valueType": "double", "unit": "Mbps", "required": false },
         { "key": "bytesUp", "paths": ["bytes_up"], "valueType": "uint64", "unit": "bytes", "required": false },
         { "key": "bytesDown", "paths": ["bytes_down"], "valueType": "uint64", "unit": "bytes", "required": false },
+        { "key": "maxWire", "paths": ["max_wire"], "valueType": "uint64", "unit": "bytes", "required": false },
+        { "key": "delivered", "paths": ["delivered"], "valueType": "uint64", "required": false },
+        { "key": "recovered", "paths": ["recovered"], "valueType": "uint64", "required": false },
         { "key": "secured", "paths": ["secured"], "valueType": "bool", "required": false },
         {
           "key": "hops",

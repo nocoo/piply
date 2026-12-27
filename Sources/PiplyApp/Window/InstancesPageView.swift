@@ -156,6 +156,8 @@ struct InstancesPageView: View {
                     InstanceSelectorCard(
                         snapshot: snap,
                         telemetry: viewModel.telemetryByInstance[snap.instance.id],
+                        remoteEndpoint: viewModel.configPreviewByInstance[snap.instance.id]?
+                            .first(where: \.isEndpoint)?.value,
                         selected: snap.instance.id == selectedSnapshot?.instance.id
                     ) {
                         viewModel.selectedInstanceId = snap.instance.id
@@ -180,6 +182,10 @@ struct InstancesPageView: View {
                         telemetry: viewModel.telemetryByInstance[snap.instance.id],
                         probeReport: viewModel.probeReports[snap.instance.id]
                     ) { viewModel.probeInstance(snap.instance.id) }
+                    InstanceConfigPreviewGroup(
+                        instance: snap.instance,
+                        items: viewModel.configPreviewByInstance[snap.instance.id] ?? []
+                    )
                     dynamicCapabilityGroup(for: snap)
                     InstanceLogsGroup(
                         logPath: viewModel.paths.logFileURL(for: snap.instance.id).path,
@@ -230,7 +236,9 @@ private extension InstancesPageView {
     func heroTitleBlock(for snap: InstanceRuntimeSnapshot) -> some View {
         let isRunning = snap.observedState == .running
         let copied = viewModel.copiedInstanceId == snap.instance.id
-        return VStack(alignment: .leading, spacing: 6) {
+        let remote = viewModel.configPreviewByInstance[snap.instance.id]?.first(where: \.isEndpoint)?.value
+        let copiedRemote = viewModel.copiedRemoteId == snap.instance.id
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 Text(snap.instance.name).font(.system(size: 21, weight: .bold))
                 PiplyStatusPill(
@@ -257,14 +265,31 @@ private extension InstancesPageView {
                     .background(PiplyTheme.accent.opacity(0.11), in: Capsule())
                 }
                 .buttonStyle(PressFeedback())
-                Text("\(snap.instance.pluginId) · \(snap.instance.bindPolicy.rawValue)")
-                    .font(PiplyTheme.caption)
-                    .foregroundStyle(PiplyTheme.detail)
+                if let remote {
+                    remoteServerButton(instanceId: snap.instance.id, remote: remote, copied: copiedRemote)
+                }
                 if let pid = snap.pid {
                     Text("PID \(pid)").font(PiplyTheme.mono).foregroundStyle(PiplyTheme.muted)
                 }
             }
         }
+    }
+
+    func remoteServerButton(instanceId: String, remote: String, copied: Bool) -> some View {
+        Button { viewModel.copyRemoteEndpoint(instanceId: instanceId, remote: remote) } label: {
+            HStack(spacing: 5) {
+                Image(systemName: "server.rack").font(.system(size: 10, weight: .semibold))
+                Text(remote).font(PiplyTheme.mono)
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 9.5, weight: .semibold))
+            }
+            .foregroundStyle(copied ? PiplyTheme.success : PiplyTheme.detail)
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .background(PiplyTheme.inset.opacity(0.82), in: Capsule())
+        }
+        .buttonStyle(PressFeedback())
+        .help("Copy remote server address")
     }
 
     func heroActionRow(for snap: InstanceRuntimeSnapshot) -> some View {

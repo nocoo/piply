@@ -22,20 +22,6 @@ enum WorkspaceTab: String, CaseIterable, Identifiable {
     }
 }
 
-struct InstanceTelemetryState: Equatable {
-    var metrics: CapabilityInvocationResult?
-    var status: CapabilityInvocationResult?
-
-    var rttMs: Double? { metrics?.projected["rttMs"].flatMap { $0.double(at: []) } }
-    var minRttMs: Double? { metrics?.projected["minRttMs"].flatMap { $0.double(at: []) } }
-    var lossPct: Double? { metrics?.projected["lossPct"].flatMap { $0.double(at: []) } }
-    var bytesUp: Int? { metrics?.projected["bytesUp"].flatMap { $0.int(at: []) } }
-    var bytesDown: Int? { metrics?.projected["bytesDown"].flatMap { $0.int(at: []) } }
-    var secured: Bool? { metrics?.projected["secured"].flatMap { $0.bool(at: []) } }
-    var activeExit: String? { status?.projected["activeExit"].flatMap { $0.string(at: []) } }
-    var exits: [String] { status?.projected["exits"].flatMap { $0.stringArray(at: []) } ?? [] }
-}
-
 struct StaticCollectDeps: Sendable {
     let configStore: ConfigStore
     let instanceStore: InstanceStore
@@ -54,6 +40,7 @@ struct StaticRefreshPayload: Sendable {
     let instancesRevision: Int
     let snapshots: [InstanceRuntimeSnapshot]
     let capabilities: [String: [CapabilityAvailability]]
+    let configPreviews: [String: [ConfigPreviewItem]]
     let envDiagnostics: EnvironmentDiagnosticsSnapshot
 }
 
@@ -122,6 +109,7 @@ final class PiplyViewModel {
     var envDiagnostics: EnvironmentDiagnosticsSnapshot
     var telemetryByInstance: [String: InstanceTelemetryState] = [:]
     var capabilitiesByInstance: [String: [CapabilityAvailability]] = [:]
+    var configPreviewByInstance: [String: [ConfigPreviewItem]] = [:]
     var flowsByInstance: [String: [JSONValue]] = [:]
     var flowsErrorByInstance: [String: String] = [:]
     var probeReports: [String: SOCKS5ProbeReport] = [:]
@@ -133,6 +121,7 @@ final class PiplyViewModel {
     var selectedTab: WorkspaceTab = .instances
     var selectedInstanceId: String?
     var copiedInstanceId: String?
+    var copiedRemoteId: String?
     var statusNotice: String?
     var errorNotice: String?
     var pendingAddInstanceEditor = false
@@ -285,13 +274,14 @@ final class PiplyViewModel {
                 while !Task.isCancelled {
                     guard let self, self.isUIVisible, self.visibilityEpoch == epoch else { break }
                     await self.runTelemetryBatch(expectedEpoch: epoch)
-                    try? await Task.sleep(for: .seconds(4))
+                    try? await Task.sleep(for: .milliseconds(2500))
                 }
             }
         } else {
             for task in detailTasks.values { task.cancel() }
             detailTasks.removeAll()
             telemetryByInstance.removeAll()
+            configPreviewByInstance.removeAll()
             flowsByInstance.removeAll()
             flowsErrorByInstance.removeAll()
             logsByInstance.removeAll()
@@ -316,6 +306,7 @@ private extension PiplyViewModel {
         snapshots = payload.snapshots
         if includeDetails {
             capabilitiesByInstance = payload.capabilities
+            configPreviewByInstance = payload.configPreviews
             envDiagnostics = payload.envDiagnostics
             loginStatus = LoginItemService.shared.currentStatus()
             cliSymlinkState = LoginItemService.installedCLISymlinkState()
@@ -372,7 +363,18 @@ private extension PiplyViewModel {
             }
         }
         guard !Task.isCancelled, isUIVisible, visibilityEpoch == expectedEpoch else { return }
-        telemetryByInstance = captured
+        applyMergedTelemetry(captured)
+    }
+
+    func applyMergedTelemetry(_ captured: [String: InstanceTelemetryState]) {
+        let now = Date().timeIntervalSince1970
+        var merged: [String: InstanceTelemetryState] = [:]
+        for (id, rawState) in captured {
+            var next = rawState
+            next.mergeHistory(from: telemetryByInstance[id], now: now)
+            merged[id] = next
+        }
+        telemetryByInstance = merged
     }
 
     func notifyMenuBarSummary() {
@@ -401,6 +403,7 @@ private extension PiplyViewModel {
         let defs = regFile.instances
         let snaps = defs.map { deps.supervisor.snapshot(instance: $0, plugin: pluginsById[$0.pluginId]) }
         var capMap: [String: [CapabilityAvailability]] = [:]
+        var previewMap: [String: [ConfigPreviewItem]] = [:]
         if includeDetails {
             for snap in snaps {
                 guard let plugin = pluginsById[snap.instance.pluginId] else { continue }
@@ -416,6 +419,7 @@ private extension PiplyViewModel {
                     hasVerifiedIdentity: verified != nil,
                     pinnedState: pinned
                 )
+                previewMap[snap.instance.id] = ConfigPreviewExtractor.extract(instance: snap.instance, plugin: plugin)
             }
         }
         let envDiag = includeDetails
@@ -429,6 +433,7 @@ private extension PiplyViewModel {
             instancesRevision: regFile.revision,
             snapshots: snaps,
             capabilities: capMap,
+            configPreviews: previewMap,
             envDiagnostics: envDiag
         )
     }

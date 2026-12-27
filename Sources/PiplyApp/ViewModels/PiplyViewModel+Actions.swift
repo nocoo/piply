@@ -2,6 +2,72 @@ import AppKit
 import Foundation
 import PiplyCore
 
+struct TelemetrySample: Equatable, Sendable {
+    let timestamp: Double
+    let rttMs: Double
+    let lossPct: Double
+    let bandwidthMbps: Double
+    let upBytesPerSec: Double
+    let downBytesPerSec: Double
+}
+
+struct InstanceTelemetryState: Equatable {
+    var metrics: CapabilityInvocationResult?
+    var status: CapabilityInvocationResult?
+    var sampledAt: Double = 0
+    var upBytesPerSec: Double = 0
+    var downBytesPerSec: Double = 0
+    var history: [TelemetrySample] = []
+
+    var rttMs: Double? { metrics?.projected["rttMs"].flatMap { $0.double(at: []) } }
+    var minRttMs: Double? { metrics?.projected["minRttMs"].flatMap { $0.double(at: []) } }
+    var lossPct: Double? { metrics?.projected["lossPct"].flatMap { $0.double(at: []) } }
+    var bandwidthMbps: Double? { metrics?.projected["bandwidthMbps"].flatMap { $0.double(at: []) } }
+    var bytesUp: Int? { metrics?.projected["bytesUp"].flatMap { $0.int(at: []) } }
+    var bytesDown: Int? { metrics?.projected["bytesDown"].flatMap { $0.int(at: []) } }
+    var maxWire: Int? { metrics?.projected["maxWire"].flatMap { $0.int(at: []) } }
+    var delivered: Int? { metrics?.projected["delivered"].flatMap { $0.int(at: []) } }
+    var recovered: Int? { metrics?.projected["recovered"].flatMap { $0.int(at: []) } }
+    var secured: Bool? { metrics?.projected["secured"].flatMap { $0.bool(at: []) } }
+    var activeExit: String? { status?.projected["activeExit"].flatMap { $0.string(at: []) } }
+    var exits: [String] { status?.projected["exits"].flatMap { $0.stringArray(at: []) } ?? [] }
+
+    var jitterMs: Double? {
+        guard let rtt = rttMs, let minRtt = minRttMs, minRtt > 0 else { return nil }
+        return max(0, rtt - minRtt)
+    }
+
+    var peakDownBytesPerSec: Double {
+        history.map(\.downBytesPerSec).max() ?? downBytesPerSec
+    }
+
+    mutating func mergeHistory(from previous: InstanceTelemetryState?, now: Double) {
+        sampledAt = now
+        var samples = previous?.history ?? []
+        if let prev = previous,
+           prev.sampledAt > 0,
+           now > prev.sampledAt,
+           let curUp = bytesUp, let prevUp = prev.bytesUp,
+           let curDown = bytesDown, let prevDown = prev.bytesDown {
+            let dt = now - prev.sampledAt
+            upBytesPerSec = curUp >= prevUp ? Double(curUp - prevUp) / dt : 0
+            downBytesPerSec = curDown >= prevDown ? Double(curDown - prevDown) / dt : 0
+        }
+        if let rtt = rttMs {
+            samples.append(TelemetrySample(
+                timestamp: now,
+                rttMs: rtt,
+                lossPct: lossPct ?? 0,
+                bandwidthMbps: bandwidthMbps ?? 0,
+                upBytesPerSec: upBytesPerSec,
+                downBytesPerSec: downBytesPerSec
+            ))
+            if samples.count > 24 { samples.removeFirst(samples.count - 24) }
+        }
+        history = samples
+    }
+}
+
 @MainActor
 extension PiplyViewModel {
     func startInstance(_ id: String) {
@@ -139,6 +205,16 @@ extension PiplyViewModel {
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(900))
             if copiedInstanceId == inst.id { copiedInstanceId = nil }
+        }
+    }
+
+    func copyRemoteEndpoint(instanceId: String, remote: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(remote, forType: .string)
+        copiedRemoteId = instanceId
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(900))
+            if copiedRemoteId == instanceId { copiedRemoteId = nil }
         }
     }
 

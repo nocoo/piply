@@ -1,9 +1,11 @@
+import AppKit
 import PiplyCore
 import SwiftUI
 
 struct InstanceSelectorCard: View {
     let snapshot: InstanceRuntimeSnapshot
     let telemetry: InstanceTelemetryState?
+    let remoteEndpoint: String?
     let selected: Bool
     let action: () -> Void
     @State private var hovered = false
@@ -12,7 +14,7 @@ struct InstanceSelectorCard: View {
 
     var body: some View {
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {
                     Circle()
                         .fill(isRunning ? PiplyTheme.success : PiplyTheme.muted)
@@ -28,6 +30,13 @@ struct InstanceSelectorCard: View {
                             .font(PiplyTheme.micro.monospacedDigit())
                             .foregroundStyle(PiplyTheme.accent)
                     }
+                }
+                if let remoteEndpoint {
+                    Text(remoteEndpoint)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(PiplyTheme.muted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
                 HStack(spacing: 6) {
                     Text(snapshot.instance.socksEndpoint.displayString)
@@ -70,9 +79,16 @@ struct InstanceHealthGroup: View {
     let onProbe: () -> Void
 
     var body: some View {
-        PreferenceGroup("Health & Telemetry") {
-            if let rtt = telemetry?.rttMs {
-                telemetrySummaryRow(rttMs: rtt)
+        PreferenceGroup("Health & Live Telemetry") {
+            if let telemetry, let rtt = telemetry.rttMs {
+                telemetryPrimaryRow(telemetry: telemetry, rttMs: rtt)
+                Divider()
+                telemetrySecondaryRow(telemetry: telemetry)
+                if telemetry.history.count >= 2 {
+                    Divider()
+                    TelemetryTrendStrip(samples: telemetry.history)
+                        .padding(.vertical, 12)
+                }
                 Divider()
             }
             PreferenceRow(
@@ -98,36 +114,78 @@ struct InstanceHealthGroup: View {
         }
     }
 
-    private func telemetrySummaryRow(rttMs: Double) -> some View {
-        let up = telemetry?.bytesUp ?? 0
-        let down = telemetry?.bytesDown ?? 0
-        let loss = telemetry?.lossPct ?? 0
-        return HStack(spacing: 18) {
-            metricCell(title: "RTT", value: "\(Int(rttMs.rounded())) ms", tint: PiplyTheme.accent)
-            Divider().frame(height: 28)
+    private func telemetryPrimaryRow(telemetry: InstanceTelemetryState, rttMs: Double) -> some View {
+        let jitter = telemetry.jitterMs.map { "+\(Int($0.rounded()))ms" } ?? "baseline"
+        let loss = telemetry.lossPct ?? 0
+        let lossTint = loss > 2 ? PiplyTheme.danger : (loss > 0.2 ? PiplyTheme.caution : PiplyTheme.success)
+        let speedText = "↓ \(formatRate(telemetry.downBytesPerSec)) · ↑ \(formatRate(telemetry.upBytesPerSec))"
+        return HStack(spacing: 16) {
             metricCell(
-                title: "Loss",
-                value: String(format: "%.1f%%", loss),
-                tint: loss > 2 ? PiplyTheme.caution : PiplyTheme.success
+                title: "Latency / Jitter",
+                value: "\(Int(rttMs.rounded())) ms",
+                sub: jitter,
+                tint: PiplyTheme.accent
             )
-            Divider().frame(height: 28)
-            metricCell(title: "Traffic", value: "\(formatBytes(up)) ↑ / \(formatBytes(down)) ↓", tint: .primary)
-            Divider().frame(height: 28)
+            Divider().frame(height: 32)
             metricCell(
-                title: "Transport",
-                value: telemetry?.secured == true ? "Secured" : "Standard",
-                tint: telemetry?.secured == true ? PiplyTheme.success : PiplyTheme.detail
+                title: "Packet Loss",
+                value: String(format: "%.2f%%", loss),
+                sub: lossStatus(loss),
+                tint: lossTint
+            )
+            Divider().frame(height: 32)
+            metricCell(
+                title: "Live Speed",
+                value: speedText,
+                sub: "Peak ↓ \(formatRate(telemetry.peakDownBytesPerSec))",
+                tint: .primary
             )
             Spacer(minLength: 0)
         }
         .padding(.vertical, 12)
     }
 
-    private func metricCell(title: String, value: String, tint: Color) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+    private func telemetrySecondaryRow(telemetry: InstanceTelemetryState) -> some View {
+        let btlbw = telemetry.bandwidthMbps.map { String(format: "%.2f Mbps", $0) } ?? "—"
+        let traffic = "\(formatBytes(telemetry.bytesUp ?? 0)) ↑ / \(formatBytes(telemetry.bytesDown ?? 0)) ↓"
+        let mtu = telemetry.maxWire.map { "\($0) B" } ?? "—"
+        let fecSub = (telemetry.recovered ?? 0) > 0
+            ? "\(telemetry.recovered ?? 0) FEC recovered"
+            : "Zero recovery needed"
+        return HStack(spacing: 16) {
+            metricCell(title: "Est. Bandwidth", value: btlbw, sub: "Passive BBR", tint: PiplyTheme.violet)
+            Divider().frame(height: 32)
+            metricCell(title: "Session Traffic", value: traffic, sub: fecSub, tint: .primary)
+            Divider().frame(height: 32)
+            metricCell(
+                title: "Wire MTU",
+                value: mtu,
+                sub: telemetry.secured == true ? "Secured" : "Standard",
+                tint: telemetry.secured == true ? PiplyTheme.success : PiplyTheme.detail
+            )
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 12)
+    }
+
+    private func metricCell(title: String, value: String, sub: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
             Text(title).font(PiplyTheme.micro).foregroundStyle(PiplyTheme.muted)
             Text(value).font(.system(size: 13.5, weight: .semibold).monospacedDigit()).foregroundStyle(tint)
+            Text(sub).font(.system(size: 11).monospacedDigit()).foregroundStyle(PiplyTheme.detail)
         }
+    }
+
+    private func lossStatus(_ loss: Double) -> String {
+        if loss <= 0.05 { return "Clean" }
+        if loss <= 2.0 { return "Mild" }
+        return "Degraded"
+    }
+
+    private func formatRate(_ bps: Double) -> String {
+        if bps < 1024 { return String(format: "%.0f B/s", bps) }
+        if bps < 1_048_576 { return String(format: "%.1f KB/s", bps / 1024) }
+        return String(format: "%.2f MB/s", bps / 1_048_576)
     }
 
     private func formatBytes(_ bytes: Int) -> String {
@@ -144,6 +202,127 @@ struct InstanceHealthGroup: View {
         case .skipped: PiplyTheme.muted
         }
         return PiplyStatusPill(text: "\(label): \(status.rawValue)", tint: tint)
+    }
+}
+
+private struct TelemetryTrendStrip: View {
+    let samples: [TelemetrySample]
+
+    var body: some View {
+        HStack(spacing: 14) {
+            sparkCard(
+                title: "Throughput (Downlink)",
+                values: samples.map(\.downBytesPerSec),
+                tint: PiplyTheme.accent,
+                footer: "Window \(samples.count) samples"
+            )
+            sparkCard(
+                title: "Latency Trend (RTT ms)",
+                values: samples.map(\.rttMs),
+                tint: PiplyTheme.success,
+                footer: latencyDeltaText
+            )
+            sparkCard(
+                title: "Packet Loss (%)",
+                values: samples.map(\.lossPct),
+                tint: maxLoss > 1.0 ? PiplyTheme.caution : PiplyTheme.violet,
+                footer: String(format: "Peak %.2f%%", maxLoss)
+            )
+        }
+    }
+
+    private var maxLoss: Double { samples.map(\.lossPct).max() ?? 0 }
+
+    private var latencyDeltaText: String {
+        guard let first = samples.first?.rttMs, let last = samples.last?.rttMs else { return "Stable" }
+        let delta = Int((last - first).rounded())
+        if abs(delta) <= 5 { return "Stable" }
+        return delta > 0 ? "+\(delta) ms" : "\(delta) ms"
+    }
+
+    private func sparkCard(title: String, values: [Double], tint: Color, footer: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(PiplyTheme.detail)
+            SparklinePath(values: values, tint: tint)
+                .frame(height: 30)
+            Text(footer).font(.system(size: 10.5).monospacedDigit()).foregroundStyle(PiplyTheme.muted)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(PiplyTheme.inset.opacity(0.55), in: .rect(cornerRadius: 12, style: .continuous))
+    }
+}
+
+private struct SparklinePath: View {
+    let values: [Double]
+    let tint: Color
+
+    var body: some View {
+        GeometryReader { geo in
+            let maxVal = max(values.max() ?? 0, 1e-6)
+            let minVal = min(values.min() ?? 0, 0)
+            let span = max(maxVal - minVal, 1e-6)
+            let stepX = values.count > 1 ? geo.size.width / CGFloat(values.count - 1) : geo.size.width
+            Path { path in
+                for (idx, val) in values.enumerated() {
+                    let xPos = CGFloat(idx) * stepX
+                    let norm = CGFloat((val - minVal) / span)
+                    let yPos = geo.size.height - max(2, min(geo.size.height - 2, norm * (geo.size.height - 4) + 2))
+                    if idx == 0 {
+                        path.move(to: CGPoint(x: xPos, y: yPos))
+                    } else {
+                        path.addLine(to: CGPoint(x: xPos, y: yPos))
+                    }
+                }
+            }
+            .stroke(tint, style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
+        }
+    }
+}
+
+struct InstanceConfigPreviewGroup: View {
+    let instance: InstanceDefinition
+    let items: [ConfigPreviewItem]
+
+    var body: some View {
+        PreferenceGroup("Configuration") {
+            if case let .externalConfig(ext) = instance.configSource {
+                PreferenceRow(title: "External Config File", detail: ext.path, symbol: "doc.text") {
+                    Button("Reveal") {
+                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: ext.path)])
+                    }
+                    .buttonStyle(PiplyButtonStyle(role: .secondary, compact: true))
+                }
+                if !items.isEmpty { Divider() }
+            }
+            if !items.isEmpty {
+                let cols = [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)]
+                LazyVGrid(columns: cols, spacing: 10) {
+                    ForEach(items) { item in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.label).font(PiplyTheme.micro).foregroundStyle(PiplyTheme.muted)
+                            Text(item.value)
+                                .font(PiplyTheme.mono)
+                                .foregroundStyle(item.isEndpoint ? PiplyTheme.accent : .primary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .textSelection(.enabled)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(PiplyTheme.inset.opacity(0.45), in: .rect(cornerRadius: 10, style: .continuous))
+                    }
+                }
+                .padding(.vertical, 12)
+            } else {
+                PreferenceRow(
+                    title: "Config Source",
+                    detail: "Mode: \(instance.configSource.modeKey) · Sensitive values are never displayed",
+                    symbol: "lock.shield"
+                ) { EmptyView() }
+            }
+        }
     }
 }
 

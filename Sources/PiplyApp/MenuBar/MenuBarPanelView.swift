@@ -169,6 +169,8 @@ struct MenuBarPanelView: View {
                         MenuBarInstanceCard(
                             snapshot: snap,
                             telemetry: viewModel.telemetryByInstance[snap.instance.id],
+                            remoteEndpoint: viewModel.configPreviewByInstance[snap.instance.id]?
+                                .first(where: \.isEndpoint)?.value,
                             capabilities: viewModel.capabilitiesByInstance[snap.instance.id] ?? [],
                             probeReport: viewModel.probeReports[snap.instance.id],
                             copied: viewModel.copiedInstanceId == snap.instance.id,
@@ -223,6 +225,7 @@ struct MenuBarPanelView: View {
 private struct MenuBarInstanceCard: View {
     let snapshot: InstanceRuntimeSnapshot
     let telemetry: InstanceTelemetryState?
+    let remoteEndpoint: String?
     let capabilities: [CapabilityAvailability]
     let probeReport: SOCKS5ProbeReport?
     let copied: Bool
@@ -269,12 +272,20 @@ private struct MenuBarInstanceCard: View {
                 .font(.system(size: 13.5, weight: .semibold))
                 .lineLimit(1)
                 .truncationMode(.tail)
-            Text(snapshot.instance.pluginId)
-                .font(PiplyTheme.micro)
-                .foregroundStyle(PiplyTheme.detail)
-                .padding(.horizontal, 7)
-                .frame(height: 20)
-                .background(PiplyTheme.inset.opacity(0.85), in: Capsule())
+            if let remoteEndpoint {
+                Text(remoteEndpoint)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(PiplyTheme.muted)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            } else {
+                Text(snapshot.instance.pluginId)
+                    .font(PiplyTheme.micro)
+                    .foregroundStyle(PiplyTheme.detail)
+                    .padding(.horizontal, 7)
+                    .frame(height: 20)
+                    .background(PiplyTheme.inset.opacity(0.85), in: Capsule())
+            }
             Spacer(minLength: 4)
             Toggle(isOn: Binding(get: { isRunning }, set: { onToggle($0) })) {
                 Text(snapshot.instance.name)
@@ -308,7 +319,11 @@ private struct MenuBarInstanceCard: View {
                     tint: signal.severity == .ok ? PiplyTheme.success : PiplyTheme.caution
                 )
             }
-            if let rtt = telemetry?.rttMs, rtt > 0 {
+            if let down = telemetry?.downBytesPerSec, down >= 1024 {
+                Text("↓\(Self.formatRate(down))")
+                    .font(PiplyTheme.mono.monospacedDigit())
+                    .foregroundStyle(PiplyTheme.accent)
+            } else if let rtt = telemetry?.rttMs, rtt > 0 {
                 Text("\(Int(rtt.rounded()))ms")
                     .font(PiplyTheme.mono.monospacedDigit())
                     .foregroundStyle(PiplyTheme.detail)
@@ -361,6 +376,11 @@ private struct MenuBarInstanceCard: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
+    }
+
+    private static func formatRate(_ bps: Double) -> String {
+        if bps < 1_048_576 { return String(format: "%.0fK/s", bps / 1024) }
+        return String(format: "%.1fM/s", bps / 1_048_576)
     }
 
     private var statusColor: Color {
