@@ -143,20 +143,25 @@ extension InstanceSupervisor {
             watchIfAppOwner(instanceId: instance.id, generation: starting.generation, identity: liveAfter)
             return record
         } catch {
-            let rollbackIdent = inspector.liveIdentity(pid: pending.pid) ?? preIdentity
-            rollbackPostExec(identity: rollbackIdent, record: record)
+            // Roll back our unreaped direct child using (pid, uid, startTimeEpochUs) so an in-flight
+            // execve executablePath transition cannot make rollback skip SIGTERM/SIGKILL.
+            rollbackPostExec(identity: preIdentity, record: record, matchExecutable: false)
             throw error
         }
     }
 
-    func rollbackPostExec(identity: ProcessIdentity, record: RuntimePidState) {
+    func rollbackPostExec(
+        identity: ProcessIdentity,
+        record: RuntimePidState,
+        matchExecutable: Bool
+    ) {
         if inspector.liveIdentity(pid: identity.pid) == nil, isPidDefinitelyAbsent(identity.pid) {
             removeDirectChild(identity.pid)
             cleanupStoppedRecord(record)
             return
         }
         do {
-            try terminateVerified(identity: identity, timeoutSec: 2.0)
+            try terminateVerified(identity: identity, timeoutSec: 2.0, matchExecutable: matchExecutable)
             cleanupStoppedRecord(record)
         } catch {
             var quarantined = record
@@ -295,20 +300,28 @@ extension InstanceSupervisor {
         }
     }
 
-    func terminateVerified(identity: ProcessIdentity, timeoutSec: Double) throws {
+    func terminateVerified(
+        identity: ProcessIdentity,
+        timeoutSec: Double,
+        matchExecutable: Bool
+    ) throws {
         guard let live = inspector.liveIdentity(pid: identity.pid),
-              live.matchesStableIdentity(identity) else { return }
+              matches(live, identity, matchExecutable: matchExecutable) else { return }
         _ = kill(identity.pid, SIGTERM)
-        if waitForExit(identity: identity, timeoutSec: timeoutSec) { return }
+        if waitForExit(identity: identity, timeoutSec: timeoutSec, matchExecutable: matchExecutable) { return }
         guard let stillLive = inspector.liveIdentity(pid: identity.pid),
-              stillLive.matchesStableIdentity(identity) else { return }
+              matches(stillLive, identity, matchExecutable: matchExecutable) else { return }
         _ = kill(identity.pid, SIGKILL)
-        if !waitForExit(identity: identity, timeoutSec: 2.0) {
+        if !waitForExit(identity: identity, timeoutSec: 2.0, matchExecutable: matchExecutable) {
             throw PiplyError(code: .gracefulTimeout, message: "Process \(identity.pid) survived termination timeout.")
         }
     }
 
-    func waitForExit(identity: ProcessIdentity, timeoutSec: Double) -> Bool {
+    func waitForExit(
+        identity: ProcessIdentity,
+        timeoutSec: Double,
+        matchExecutable: Bool
+    ) -> Bool {
         let isDirect = isDirectChild(identity.pid)
         let deadline = Date().addingTimeInterval(timeoutSec)
         while Date() < deadline {
@@ -317,13 +330,17 @@ extension InstanceSupervisor {
                 _ = waitpid(identity.pid, &status, WNOHANG)
             }
             guard let live = inspector.liveIdentity(pid: identity.pid),
-                  live.matchesStableIdentity(identity) else {
+                  matches(live, identity, matchExecutable: matchExecutable) else {
                 removeDirectChild(identity.pid)
                 return true
             }
             Thread.sleep(forTimeInterval: 0.05)
         }
         return false
+    }
+
+    private func matches(_ live: ProcessIdentity, _ expected: ProcessIdentity, matchExecutable: Bool) -> Bool {
+        matchExecutable ? live.matchesStableIdentity(expected) : live.matchesProcessInstance(expected)
     }
 
     func isPidDefinitelyAbsent(_ pid: Int32) -> Bool {

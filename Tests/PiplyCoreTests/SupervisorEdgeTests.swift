@@ -179,6 +179,34 @@ final class SupervisorEdgeTests: XCTestCase {
         }
     }
 
+    func testPostExecIdentitySettlesFromParentImageAndRejectsMismatch() throws {
+        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
+        let pre = ProcessIdentity(
+            pid: 4242, pgid: 4242, sid: 4242, uid: 501, startTimeEpochUs: 1000, executablePath: "/usr/bin/xctest"
+        )
+        let target = ProcessIdentity(
+            pid: 4242, pgid: 4242, sid: 4242, uid: 501, startTimeEpochUs: 1000, executablePath: "/bin/echo"
+        )
+        let trans = SequenceMockInspector(identities: [pre, target])
+        let sup = InstanceSupervisor(paths: paths, inspector: trans, ownerTag: "app")
+        let settled = try sup.verifyPostExecIdentity(pid: 4242, preIdentity: pre, expectedExecutable: "/bin/echo")
+        XCTAssertEqual(settled.executablePath, "/bin/echo")
+        XCTAssertTrue(settled.matchesProcessInstance(pre))
+        XCTAssertFalse(settled.matchesStableIdentity(pre))
+
+        let rogue = ProcessIdentity(
+            pid: 4242, pgid: 4242, sid: 4242, uid: 501, startTimeEpochUs: 1000, executablePath: "/bin/cat"
+        )
+        let badSup = InstanceSupervisor(
+            paths: paths,
+            inspector: SequenceMockInspector(identities: [rogue]),
+            ownerTag: "app"
+        )
+        XCTAssertThrowsError(
+            try badSup.verifyPostExecIdentity(pid: 4242, preIdentity: pre, expectedExecutable: "/bin/echo")
+        )
+    }
+
     private func makeRunningRecord(instanceId: String, pid: Int32, paths: ConfigPaths) -> RuntimePidState {
         RuntimePidState(
             instanceId: instanceId,
@@ -208,6 +236,21 @@ private struct NilSocketMockInspector: ProcessInspecting {
     func liveIdentity(pid: Int32) -> ProcessIdentity? { real.liveIdentity(pid: pid) }
     func listeningSockets(pid: Int32) -> [ListeningSocketInfo] { [] }
     func inspectListeningSockets(pid: Int32) -> [ListeningSocketInfo]? { nil }
+    func isListenerOwned(endpoint: HostPort, expectedPid: Int32) -> Bool { false }
+    func hasEstablishedTCPPeer(pid: Int32, expectedTuple: EstablishedTCPTuple) -> Bool { false }
+    func reversedPeerTCPTuple(clientFd: Int32) -> EstablishedTCPTuple? { nil }
+    func unixPeerCredentials(fd: Int32) -> UnixPeerCredentials? { nil }
+}
+
+private final class SequenceMockInspector: ProcessInspecting, @unchecked Sendable {
+    private let lock = NSLock()
+    private var identities: [ProcessIdentity]
+    init(identities: [ProcessIdentity]) { self.identities = identities }
+    func liveIdentity(pid: Int32) -> ProcessIdentity? {
+        lock.lock(); defer { lock.unlock() }
+        return identities.count > 1 ? identities.removeFirst() : identities.first
+    }
+    func listeningSockets(pid: Int32) -> [ListeningSocketInfo] { [] }
     func isListenerOwned(endpoint: HostPort, expectedPid: Int32) -> Bool { false }
     func hasEstablishedTCPPeer(pid: Int32, expectedTuple: EstablishedTCPTuple) -> Bool { false }
     func reversedPeerTCPTuple(clientFd: Int32) -> EstablishedTCPTuple? { nil }

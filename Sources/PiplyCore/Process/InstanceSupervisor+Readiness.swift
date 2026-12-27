@@ -7,23 +7,34 @@ extension InstanceSupervisor {
         preIdentity: ProcessIdentity,
         expectedExecutable: String
     ) throws -> ProcessIdentity {
-        guard let live = inspector.liveIdentity(pid: pid) else {
-            throw PiplyError(code: .runtimeError, message: "Process \(pid) exited immediately after exec.")
-        }
-        guard live.uid == preIdentity.uid && live.startTimeEpochUs == preIdentity.startTimeEpochUs else {
-            throw PiplyError(code: .runtimeError, message: "Process \(pid) identity changed unexpectedly after exec.")
-        }
         let allowed = allowedExecutablePaths(for: expectedExecutable)
-        let observedResolved = URL(fileURLWithPath: live.executablePath).resolvingSymlinksInPath().path
-        if !live.executablePath.isEmpty,
-           !allowed.contains(observedResolved),
-           !allowed.contains(live.executablePath) {
-            throw PiplyError(
-                code: .runtimeError,
-                message: "Observed executable '\(live.executablePath)' does not match expected '\(expectedExecutable)'."
-            )
+        // XNU closes FD_CLOEXEC pipes slightly before proc_pidpath reflects the new exec image;
+        // briefly wait for the path to transition away from the pre-exec parent image.
+        let settleDeadline = Date().addingTimeInterval(0.5)
+        while true {
+            guard let live = inspector.liveIdentity(pid: pid) else {
+                throw PiplyError(code: .runtimeError, message: "Process \(pid) exited immediately after exec.")
+            }
+            guard live.matchesProcessInstance(preIdentity) else {
+                throw PiplyError(
+                    code: .runtimeError,
+                    message: "Process \(pid) identity changed unexpectedly after exec."
+                )
+            }
+            let observedResolved = URL(fileURLWithPath: live.executablePath).resolvingSymlinksInPath().path
+            let matched = !live.executablePath.isEmpty
+                && (allowed.contains(observedResolved) || allowed.contains(live.executablePath))
+            if matched {
+                return live
+            }
+            let stillPreExecImage = live.executablePath.isEmpty
+                || live.executablePath == preIdentity.executablePath
+            if !stillPreExecImage || Date() >= settleDeadline {
+                let msg = "Observed executable '\(live.executablePath)' does not match '\(expectedExecutable)'."
+                throw PiplyError(code: .runtimeError, message: msg)
+            }
+            Thread.sleep(forTimeInterval: 0.005)
         }
-        return live
     }
 
     func allowedExecutablePaths(for executablePath: String) -> Set<String> {

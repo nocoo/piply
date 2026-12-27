@@ -26,10 +26,13 @@ public struct ProcessIdentity: Sendable, Codable, Equatable {
     }
 
     public func matchesStableIdentity(_ other: ProcessIdentity) -> Bool {
+        matchesProcessInstance(other) && executablePath == other.executablePath
+    }
+
+    public func matchesProcessInstance(_ other: ProcessIdentity) -> Bool {
         pid == other.pid
             && uid == other.uid
             && startTimeEpochUs == other.startTimeEpochUs
-            && executablePath == other.executablePath
     }
 }
 

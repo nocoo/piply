@@ -173,7 +173,7 @@ public final class InstanceSupervisor: @unchecked Sendable {
         } catch {
             if !reusedExisting, let ident = record.identity {
                 try? FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
-                    rollbackPostExec(identity: ident, record: record)
+                    rollbackPostExec(identity: ident, record: record, matchExecutable: true)
                 }
             }
             throw error
@@ -223,12 +223,12 @@ public final class InstanceSupervisor: @unchecked Sendable {
 
             let waitSec = max(1, timeoutSec ?? 3)
             if let quitHook = gracefulControlQuit, quitHook(record) {
-                if waitForExit(identity: ident, timeoutSec: Double(waitSec)) {
+                if waitForExit(identity: ident, timeoutSec: Double(waitSec), matchExecutable: true) {
                     cleanupStoppedRecord(record)
                     return
                 }
             }
-            try terminateVerified(identity: ident, timeoutSec: Double(waitSec))
+            try terminateVerified(identity: ident, timeoutSec: Double(waitSec), matchExecutable: true)
             cleanupStoppedRecord(record)
         }
         try? instanceStore.setDesiredState(id: instanceId, state: .stopped)
