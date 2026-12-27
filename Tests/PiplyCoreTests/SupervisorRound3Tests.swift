@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 @testable import PiplyCore
+import PiplySpawnBridge
 import XCTest
 
 final class SupervisorRound3Tests: XCTestCase {
@@ -195,6 +196,89 @@ final class SupervisorRound3Tests: XCTestCase {
         XCTAssertFalse(sup3.isInBackoff(instanceId: "missing-id"))
         XCTAssertThrowsError(try sup3.restart(instanceId: "missing-id"))
         XCTAssertThrowsError(try sup3.stopAndRemove(instanceId: "missing-id"))
+    }
+
+    func testPreSpawnReadFailureUnwindsReservationAndSpawnOverflowFailsClosed() throws {
+        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
+        try paths.ensureDirectories()
+        let port = try FakeSOCKS5Fixture.allocateFreePort()
+        let srv = root.appendingPathComponent("prespawn.py")
+        try FakeSOCKS5Fixture.writeScript(at: srv, port: port)
+        try InstanceStore(paths: paths).create(makeInstance(id: "ps1", port: port, executable: srv.path))
+
+        let sup = InstanceSupervisor(paths: paths, ownerTag: "app")
+        sup.beforeSpawnHook = {
+            chmod(paths.instancesFileURL.path, 0o000)
+        }
+        XCTAssertThrowsError(try sup.start(instanceId: "ps1"))
+        chmod(paths.instancesFileURL.path, 0o600)
+        // Reservation was cleanly unwound on pre-spawn failure so no stranded starting/ambiguous record remains.
+        XCTAssertNil(try sup.readPidState(instanceId: "ps1"))
+        sup.beforeSpawnHook = nil
+        try sup.reconcileOnStartup()
+        let started = try sup.start(instanceId: "ps1")
+        XCTAssertEqual(started.state, .running)
+        try sup.stop(instanceId: "ps1")
+
+        // Fail-closed descriptor isolation when child fd buffer overflows (R4-P2-07).
+        piply_test_set_fd_buf_cap_override(1)
+        defer { piply_test_set_fd_buf_cap_override(0) }
+        let req = GatedSpawnRequest(
+            executablePath: "/usr/bin/true",
+            arguments: [],
+            workingDirectory: "/tmp",
+            environment: ["PATH": "/usr/bin:/bin"],
+            logPath: "",
+            discardStdio: true
+        )
+        XCTAssertThrowsError(try GatedSpawner().begin(request: req)) {
+            XCTAssertEqual(($0 as? PiplyError)?.code, .runtimeError)
+        }
+    }
+
+    func testLegacyRowIdentityAndPortConflictRetryTerminal() throws {
+        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
+        try paths.ensureDirectories()
+        let port = try FakeSOCKS5Fixture.allocateFreePort()
+        let srv = root.appendingPathComponent("leg.py")
+        try FakeSOCKS5Fixture.writeScript(at: srv, port: port)
+        let store = InstanceStore(paths: paths)
+        // Write a legacy row with nil rowUid directly to instances.json.
+        let legacy = InstanceDefinition(
+            id: "leg1",
+            name: "Legacy",
+            pluginId: "ssh-socks",
+            configSource: .none(arguments: ["ssh_target": "host.local"]),
+            socksEndpoint: HostPort(host: "127.0.0.1", port: port),
+            executableOverride: srv.path
+        )
+        let file = InstanceRegistryFile(revision: 1, instances: [legacy])
+        try AtomicFileWriter.writePrivate(try JSONEncoder().encode(file), to: paths.instancesFileURL)
+
+        let stamped = try store.ensureRowIdentity(id: "leg1")
+        let oldUid = try XCTUnwrap(stamped.rowUid)
+        // Replace row before stop -> stop with oldUid fails closed without stopping replacement.
+        _ = try store.remove(id: "leg1")
+        try store.create(makeInstance(id: "leg1", port: port, executable: srv.path))
+        let sup = InstanceSupervisor(paths: paths, ownerTag: "app")
+        let replacement = try sup.start(instanceId: "leg1")
+        defer { try? sup.stop(instanceId: "leg1") }
+        XCTAssertThrowsError(try sup.stop(instanceId: "leg1", expectedRowUid: oldUid)) {
+            XCTAssertEqual(($0 as? PiplyError)?.code, .requestConflict)
+        }
+        XCTAssertEqual(try sup.readPidState(instanceId: "leg1")?.pid, replacement.pid)
+
+        // Port conflict during scheduled retry is terminal (does not re-enter backoff, R4-P2-04).
+        let busy = try RoutingTCPHTTPServer { _ in
+            FakeHTTPResponse(statusCode: 200, contentType: "text/plain", body: Data())
+        }
+        defer { busy.close() }
+        var conflictInst = makeInstance(id: "pc1", port: busy.port, executable: srv.path)
+        conflictInst.desiredState = .running
+        try store.create(conflictInst)
+        let ep = sup.currentRetryEpoch("pc1")
+        sup.runScheduledRetry(instanceId: "pc1", expectedEpoch: ep)
+        XCTAssertFalse(sup.isInBackoff(instanceId: "pc1"))
     }
 
     private func makeInstance(id: String, port: Int, executable: String) -> InstanceDefinition {

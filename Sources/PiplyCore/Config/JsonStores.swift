@@ -242,6 +242,25 @@ public struct InstanceStore: Sendable {
         }
     }
 
+    /// Returns the instance with a guaranteed non-nil `rowUid`, stamping and persisting legacy rows under lock.
+    public func ensureRowIdentity(id: String) throws -> InstanceDefinition {
+        try FileLock.withLock(at: paths.registryLockURL) {
+            var file = try loadFile()
+            guard let idx = file.instances.firstIndex(where: { $0.id == id }) else {
+                throw PiplyError(code: .notFound, message: "Instance '\(id)' not found.")
+            }
+            if file.instances[idx].rowUid != nil {
+                return file.instances[idx]
+            }
+            var stamped = file.instances[idx]
+            stamped.stampRowIdentity(preserving: file.instances[idx])
+            file.instances[idx] = stamped
+            file.revision += 1
+            try writeFile(file)
+            return stamped
+        }
+    }
+
     public func removeIf(
         id: String,
         expectedRowUid: String? = nil,

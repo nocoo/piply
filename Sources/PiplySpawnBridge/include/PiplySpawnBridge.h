@@ -32,4 +32,7 @@ bool piply_gated_spawn_abort(
     int err_read_fd
 );
 
+/* Test-only override for child fd enumeration buffer capacity (0 = dynamic sizing). */
+void piply_test_set_fd_buf_cap_override(size_t cap);
+
 #endif

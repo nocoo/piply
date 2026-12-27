@@ -173,9 +173,9 @@ extension InstanceSupervisor {
 
     private func isTransientRetryLaunchFailure(_ error: PiplyError) -> Bool {
         switch error.code {
-        case .runtimeError, .portConflict, .gracefulTimeout, .indeterminate:
+        case .runtimeError, .gracefulTimeout, .indeterminate:
             return true
-        case .requestConflict, .ambiguousTarget, .notFound, .invalidArgs,
+        case .portConflict, .requestConflict, .ambiguousTarget, .notFound, .invalidArgs,
              .untrustedPlugin, .forbiddenBind, .permissionDenied, .identityUnverified,
              .unsupportedSchemaVersion, .corruptData, .socketPathTooLong, .capabilityUnsupported:
             return false

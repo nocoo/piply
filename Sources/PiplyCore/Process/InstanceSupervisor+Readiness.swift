@@ -232,4 +232,98 @@ extension InstanceSupervisor {
             return policy == .reviewedCustom && sock.isWildcard
         }
     }
+
+    func unwindFailedStart(
+        instanceId: String,
+        starting: RuntimePidState,
+        spawnedPending: VerifiedPendingLaunch?,
+        originalError: Error
+    ) throws {
+        if let livePending = spawnedPending {
+            try unwindPostSpawnOutsideRegistry(
+                instanceId: instanceId,
+                livePending: livePending,
+                originalError: originalError
+            )
+        } else {
+            try unwindPreSpawnReservation(
+                instanceId: instanceId,
+                starting: starting,
+                originalError: originalError
+            )
+        }
+    }
+
+    func unwindPreSpawnReservation(
+        instanceId: String,
+        starting: RuntimePidState,
+        originalError: Error
+    ) throws {
+        do {
+            try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
+                guard let current = try? readPidState(instanceId: instanceId),
+                      current.state == .starting,
+                      current.pid == nil,
+                      current.operationId == starting.operationId,
+                      current.launchId == starting.launchId,
+                      current.generation == starting.generation else {
+                    return
+                }
+                cleanupIfMatches(starting)
+            }
+        } catch let unwindErr {
+            throw PiplyError(
+                code: .runtimeError,
+                message: "Start failed (\(originalError)) and pre-spawn cleanup failed (\(unwindErr))."
+            )
+        }
+    }
+
+    func unwindPostSpawnOutsideRegistry(
+        instanceId: String,
+        livePending: VerifiedPendingLaunch,
+        originalError: Error
+    ) throws {
+        do {
+            try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
+                rollbackPostExec(identity: livePending.identity, record: livePending.record, matchExecutable: false)
+            }
+        } catch let unwindErr {
+            watchIfAppOwner(
+                instanceId: instanceId,
+                generation: livePending.record.generation,
+                identity: livePending.identity
+            )
+            try? terminateVerified(identity: livePending.identity, timeoutSec: 1, matchExecutable: false)
+            throw PiplyError(
+                code: .runtimeError,
+                message: "Start commit failed (\(originalError)) and rollback failed (\(unwindErr))."
+            )
+        }
+    }
+
+    func verifyAndReserveStopForRow(instanceId: String, expectedRowUid: String) throws {
+        try instanceStore.withRegistryTransaction { file, _ in
+            guard let row = file.instances.first(where: { $0.id == instanceId }),
+                  row.rowUid == expectedRowUid else {
+                throw PiplyError(
+                    code: .requestConflict,
+                    message: "Instance '\(instanceId)' was removed or replaced before stop."
+                )
+            }
+            try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
+                guard var record = try readPidState(instanceId: instanceId) else { return }
+                if record.state == .ambiguous && record.identity == nil {
+                    throw PiplyError(
+                        code: .ambiguousTarget,
+                        message: "Instance '\(instanceId)' is quarantined as ambiguous without process identity."
+                    )
+                }
+                if record.state == .running || record.state == .starting || record.state == .pendingExec {
+                    record.state = .stopping
+                    try writePidState(record)
+                }
+            }
+        }
+    }
 }

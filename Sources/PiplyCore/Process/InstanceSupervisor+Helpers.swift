@@ -337,12 +337,6 @@ extension InstanceSupervisor {
         return committed
     }
 
-    func unwindPostSpawnOutsideRegistry(instanceId: String, livePending: VerifiedPendingLaunch) {
-        try? FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
-            rollbackPostExec(identity: livePending.identity, record: livePending.record, matchExecutable: false)
-        }
-    }
-
     func stopLocked(
         instanceId: String,
         timeoutSec: Int?,
@@ -402,11 +396,18 @@ extension InstanceSupervisor {
     func commitDesiredStopped(
         instanceId: String,
         expectedStoppedGeneration: Int?,
+        expectedRowUid: String? = nil,
         usingStore: InstanceStore? = nil
     ) throws {
         let store = usingStore ?? instanceStore
         try store.withRegistryTransaction { file, persist in
             guard let idx = file.instances.firstIndex(where: { $0.id == instanceId }) else { return }
+            if let expectedRowUid, file.instances[idx].rowUid != expectedRowUid {
+                throw PiplyError(
+                    code: .requestConflict,
+                    message: "Instance '\(instanceId)' was replaced concurrently during stop."
+                )
+            }
             try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
                 if let liveRec = try readPidState(instanceId: instanceId) {
                     if let expected = expectedStoppedGeneration, liveRec.generation > expected {

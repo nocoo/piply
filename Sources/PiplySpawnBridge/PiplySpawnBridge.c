@@ -87,58 +87,53 @@ static int ensure_fd_above_stdio(int fd) {
     return moved;
 }
 
-static size_t allocate_child_fd_buffer(struct proc_fdinfo **out_buf, int min_limit, int *out_fallback_limit) {
-    int limit = min_limit;
+static size_t g_test_fd_buf_cap_override = 0;
+
+void piply_test_set_fd_buf_cap_override(size_t cap) {
+    g_test_fd_buf_cap_override = cap;
+}
+
+static size_t allocate_child_fd_buffer(struct proc_fdinfo **out_buf) {
     size_t capacity = 4096;
-    int buf_size = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, NULL, 0);
-    if (buf_size > 0) {
-        size_t est = ((size_t)buf_size / sizeof(struct proc_fdinfo)) * 4 + 128;
-        if (est > capacity) {
-            capacity = est;
+    if (g_test_fd_buf_cap_override > 0) {
+        capacity = g_test_fd_buf_cap_override;
+    } else {
+        int buf_size = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, NULL, 0);
+        if (buf_size > 0) {
+            size_t est = ((size_t)buf_size / sizeof(struct proc_fdinfo)) * 4 + 256;
+            if (est > capacity) {
+                capacity = est;
+            }
         }
     }
-    struct rlimit rl;
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > 0) {
-        rlim_t capped = rl.rlim_cur > 65536 ? 65536 : rl.rlim_cur;
-        if ((int)capped > limit) {
-            limit = (int)capped;
-        }
-    } else if (limit < 16384) {
-        limit = 16384;
-    }
-    *out_fallback_limit = limit;
     *out_buf = (struct proc_fdinfo *)malloc(capacity * sizeof(struct proc_fdinfo));
     return *out_buf ? capacity : 0;
 }
 
-/* Strictly async-signal-safe child-side descriptor isolation using preallocated buffer (R3-P2-02). */
-static void close_unlisted_fds_in_child(
+/* Strictly async-signal-safe, fail-closed child-side descriptor isolation (R4-P2-07). */
+static bool close_unlisted_fds_in_child(
     int keep1,
     int keep2,
     int keep3,
     struct proc_fdinfo *fd_buf,
-    size_t fd_buf_cap,
-    int fallback_limit
+    size_t fd_buf_cap
 ) {
-    if (fd_buf && fd_buf_cap > 0) {
-        int buf_bytes = (int)(fd_buf_cap * sizeof(struct proc_fdinfo));
-        int filled = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fd_buf, buf_bytes);
-        if (filled > 0 && filled < buf_bytes) {
-            int count = filled / (int)sizeof(struct proc_fdinfo);
-            for (int i = 0; i < count; i++) {
-                int fd = fd_buf[i].proc_fd;
-                if (fd >= 3 && fd != keep1 && fd != keep2 && fd != keep3) {
-                    close(fd);
-                }
-            }
-            return;
-        }
+    if (!fd_buf || fd_buf_cap == 0) {
+        return false;
     }
-    for (int fd = 3; fd < fallback_limit; fd++) {
-        if (fd != keep1 && fd != keep2 && fd != keep3) {
+    int buf_bytes = (int)(fd_buf_cap * sizeof(struct proc_fdinfo));
+    int filled = proc_pidinfo(getpid(), PROC_PIDLISTFDS, 0, fd_buf, buf_bytes);
+    if (filled <= 0 || filled >= buf_bytes) {
+        return false;
+    }
+    int count = filled / (int)sizeof(struct proc_fdinfo);
+    for (int i = 0; i < count; i++) {
+        int fd = fd_buf[i].proc_fd;
+        if (fd >= 3 && fd != keep1 && fd != keep2 && fd != keep3) {
             close(fd);
         }
     }
+    return true;
 }
 
 static bool reap_pid_bounded(pid_t pid, bool kill_immediately) {
@@ -206,15 +201,17 @@ int piply_gated_spawn_begin(
     set_cloexec(err_pipe[1]);
     (void)fcntl(go_pipe[1], F_SETNOSIGPIPE, 1);
 
-    int max_pipe_fd = ready_pipe[1];
-    if (go_pipe[0] > max_pipe_fd) { max_pipe_fd = go_pipe[0]; }
-    if (err_pipe[1] > max_pipe_fd) { max_pipe_fd = err_pipe[1]; }
-    if (ready_pipe[0] > max_pipe_fd) { max_pipe_fd = ready_pipe[0]; }
-    if (go_pipe[1] > max_pipe_fd) { max_pipe_fd = go_pipe[1]; }
-    if (err_pipe[0] > max_pipe_fd) { max_pipe_fd = err_pipe[0]; }
     struct proc_fdinfo *child_fd_buf = NULL;
-    int fallback_fd_limit = 0;
-    size_t child_fd_cap = allocate_child_fd_buffer(&child_fd_buf, max_pipe_fd + 16, &fallback_fd_limit);
+    size_t child_fd_cap = allocate_child_fd_buffer(&child_fd_buf);
+    if (!child_fd_buf || child_fd_cap == 0) {
+        close(ready_pipe[0]);
+        close(ready_pipe[1]);
+        close(go_pipe[0]);
+        close(go_pipe[1]);
+        close(err_pipe[0]);
+        close(err_pipe[1]);
+        return ENOMEM;
+    }
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -237,12 +234,13 @@ int piply_gated_spawn_begin(
         if (child_ready < 0 || child_go < 0 || child_err < 0) {
             _exit(125);
         }
-        if (child_ready + 1 > fallback_fd_limit) { fallback_fd_limit = child_ready + 1; }
-        if (child_go + 1 > fallback_fd_limit) { fallback_fd_limit = child_go + 1; }
-        if (child_err + 1 > fallback_fd_limit) { fallback_fd_limit = child_err + 1; }
-        close_unlisted_fds_in_child(
-            child_ready, child_go, child_err, child_fd_buf, child_fd_cap, fallback_fd_limit
-        );
+        if (!close_unlisted_fds_in_child(child_ready, child_go, child_err, child_fd_buf, child_fd_cap)) {
+            uint8_t fail = 0;
+            (void)write(child_ready, &fail, 1);
+            close(child_ready);
+            close(child_go);
+            write_err_and_exit(child_err, ERANGE, 125);
+        }
 
         if (setsid() == (pid_t)-1) {
             int e = errno;

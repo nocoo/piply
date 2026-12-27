@@ -171,16 +171,18 @@ public final class InstanceSupervisor: @unchecked Sendable {
         guard let prepared = reservation.prepared else {
             throw PiplyError(code: .runtimeError, message: "Missing launch preparation for '\(instanceId)'.")
         }
-        beforeSpawnHook?()
-        let livePending = try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
-            try executeSpawnAndReadiness(
-                reservation: reservation,
-                prepared: prepared,
-                expectedRetryEpoch: expectedRetryEpoch
-            )
-        }
-        // Unified post-spawn owner: every commit/hook/IO error unwinds outside registry.lock (R3-P1-01/02).
+        // Unified post-reservation owner: every pre-spawn or post-spawn failure unwinds cleanly (R4-P1-01).
+        var spawnedPending: VerifiedPendingLaunch?
         do {
+            beforeSpawnHook?()
+            let livePending = try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
+                try executeSpawnAndReadiness(
+                    reservation: reservation,
+                    prepared: prepared,
+                    expectedRetryEpoch: expectedRetryEpoch
+                )
+            }
+            spawnedPending = livePending
             beforeStartCommitHook?()
             let committed = try commitStartedLaunch(
                 reservation: reservation,
@@ -190,7 +192,12 @@ public final class InstanceSupervisor: @unchecked Sendable {
             notifyObserver()
             return committed
         } catch {
-            unwindPostSpawnOutsideRegistry(instanceId: instanceId, livePending: livePending)
+            try unwindFailedStart(
+                instanceId: instanceId,
+                starting: prepared.startingRecord,
+                spawnedPending: spawnedPending,
+                originalError: error
+            )
             throw error
         }
     }
@@ -198,13 +205,21 @@ public final class InstanceSupervisor: @unchecked Sendable {
     public func stop(
         instanceId: String,
         timeoutSec: Int? = nil,
+        expectedRowUid: String? = nil,
         gracefulControlQuit: ((RuntimePidState) -> Bool)? = nil
     ) throws {
         invalidateRetry(instanceId: instanceId)
+        if let expectedRowUid {
+            try verifyAndReserveStopForRow(instanceId: instanceId, expectedRowUid: expectedRowUid)
+        }
         let stoppedGeneration = try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
             try stopLocked(instanceId: instanceId, timeoutSec: timeoutSec, gracefulControlQuit: gracefulControlQuit)
         }
-        try commitDesiredStopped(instanceId: instanceId, expectedStoppedGeneration: stoppedGeneration)
+        try commitDesiredStopped(
+            instanceId: instanceId,
+            expectedStoppedGeneration: stoppedGeneration,
+            expectedRowUid: expectedRowUid
+        )
         notifyObserver()
     }
 
@@ -213,11 +228,17 @@ public final class InstanceSupervisor: @unchecked Sendable {
         timeoutSec: Int? = nil,
         gracefulControlQuit: ((RuntimePidState) -> Bool)? = nil
     ) throws -> RuntimePidState {
-        guard let target = try instanceStore.get(id: instanceId) else {
-            throw PiplyError(code: .notFound, message: "Instance '\(instanceId)' not found.")
+        let target = try instanceStore.ensureRowIdentity(id: instanceId)
+        guard let rowUid = target.rowUid else {
+            throw PiplyError(code: .runtimeError, message: "Missing row identity for '\(instanceId)'.")
         }
-        try stop(instanceId: instanceId, timeoutSec: timeoutSec, gracefulControlQuit: gracefulControlQuit)
-        return try startInternal(instanceId: instanceId, expectedRetryEpoch: nil, expectedRowUid: target.rowUid)
+        try stop(
+            instanceId: instanceId,
+            timeoutSec: timeoutSec,
+            expectedRowUid: rowUid,
+            gracefulControlQuit: gracefulControlQuit
+        )
+        return try startInternal(instanceId: instanceId, expectedRetryEpoch: nil, expectedRowUid: rowUid)
     }
 
     public func stopAndRemove(
@@ -225,12 +246,18 @@ public final class InstanceSupervisor: @unchecked Sendable {
         timeoutSec: Int? = nil,
         gracefulControlQuit: ((RuntimePidState) -> Bool)? = nil
     ) throws -> InstanceDefinition {
-        guard let target = try instanceStore.get(id: instanceId) else {
-            throw PiplyError(code: .notFound, message: "Instance '\(instanceId)' not found.")
+        let target = try instanceStore.ensureRowIdentity(id: instanceId)
+        guard let rowUid = target.rowUid else {
+            throw PiplyError(code: .runtimeError, message: "Missing row identity for '\(instanceId)'.")
         }
-        try stop(instanceId: instanceId, timeoutSec: timeoutSec, gracefulControlQuit: gracefulControlQuit)
+        try stop(
+            instanceId: instanceId,
+            timeoutSec: timeoutSec,
+            expectedRowUid: rowUid,
+            gracefulControlQuit: gracefulControlQuit
+        )
         // Strict lock order: registry.lock -> inst-<id>.lock; guard rowUid so remove+recreate cannot be deleted.
-        let removed = try instanceStore.removeIf(id: instanceId, expectedRowUid: target.rowUid) {
+        let removed = try instanceStore.removeIf(id: instanceId, expectedRowUid: rowUid) {
             try FileLock.withLock(at: paths.instanceLockURL(for: instanceId)) {
                 if let residual = try readPidState(instanceId: instanceId) {
                     throw PiplyError(
