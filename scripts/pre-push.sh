@@ -94,8 +94,10 @@ for oid in "${oids[@]}"; do
     test "$bundle_bytes" -lt 8000000
     tmp_cfg="$(mktemp -d /tmp/piply-p1-XXXXXX)"
     chmod 700 "$tmp_cfg"
-    PIPLY_TEST_MODE=1 "${APP}/Contents/MacOS/piply" --config-dir "$tmp_cfg" --version >/dev/null
-    PIPLY_TEST_MODE=1 "${APP}/Contents/MacOS/piply" --config-dir "$tmp_cfg" --skill >/dev/null
+    app_abs="$(cd "$(dirname "$APP")" && pwd)/$(basename "$APP")"
+    test "$(cd /tmp && env -u PIPLY_TEST_PLUGINS_DIR PIPLY_TEST_MODE=1 "${app_abs}/Contents/MacOS/piply" --config-dir "$tmp_cfg" --version | tr -d '\r\n')" = "piply ${VERSION_STR}"
+    (cd /tmp && env -u PIPLY_TEST_PLUGINS_DIR PIPLY_TEST_MODE=1 "${app_abs}/Contents/MacOS/piply" --config-dir "$tmp_cfg" --skill >/dev/null)
+    (cd /tmp && env -u PIPLY_TEST_PLUGINS_DIR PIPLY_TEST_MODE=1 "${app_abs}/Contents/MacOS/piply" --config-dir "$tmp_cfg" plugin list --json) | jq -e '.ok == true and (.data | map(.id) | index("yamabiko") != null and index("ssh-socks") != null)' >/dev/null
     rm -rf "$tmp_cfg"
     popd >/dev/null
     cleanup

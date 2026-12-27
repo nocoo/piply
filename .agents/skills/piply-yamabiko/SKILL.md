@@ -22,7 +22,7 @@ Use this skill whenever adding a new `yamabiko` server configuration, registerin
      --id <instance-id> \
      --plugin yamabiko \
      --config-mode external \
-     --config-path <abs-0600-toml-path> \
+     --config-file <abs-0600-toml-path> \
      --socks 127.0.0.1:<socks-port> \
      --metrics 127.0.0.1:<metrics-port> \
      --bind-policy loopbackOnly \

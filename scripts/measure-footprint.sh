@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # scripts/measure-footprint.sh — Sample Darwin ri_phys_footprint (MiB) and CPU time for a target PID.
+# Verifies continuous PID identity and fails non-zero if the target exits early or sampling drops.
 # Usage: ./scripts/measure-footprint.sh --pid <pid> [--settle-sec 60] [--duration-sec 300] [--interval-sec 5]
 set -euo pipefail
 
@@ -32,7 +33,19 @@ let settle = Double(CommandLine.arguments[2]) ?? 60
 let duration = Double(CommandLine.arguments[3]) ?? 300
 let interval = max(0.5, Double(CommandLine.arguments[4]) ?? 5)
 
-func sampleRUsage(_ pid: Int32) -> (footprintBytes: UInt64, cpuNs: UInt64)? {
+struct Sample {
+    let monotonicNs: UInt64
+    let startTimeUs: Int64
+    let footprintBytes: UInt64
+    let cpuNs: UInt64
+}
+
+func sampleProcess(_ pid: Int32) -> Sample? {
+    var bsd = proc_bsdinfo()
+    let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.stride)
+    guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsd, bsdSize) == bsdSize else { return nil }
+    let startUs = Int64(bsd.pbi_start_tvsec) * 1_000_000 + Int64(bsd.pbi_start_tvusec)
+
     var info = rusage_info_v4()
     let rc = withUnsafeMutablePointer(to: &info) { ptr -> Int32 in
         ptr.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { raw in
@@ -44,27 +57,39 @@ func sampleRUsage(_ pid: Int32) -> (footprintBytes: UInt64, cpuNs: UInt64)? {
     mach_timebase_info(&tb)
     let ticks = info.ri_user_time + info.ri_system_time
     let cpuNs = (ticks * UInt64(tb.numer)) / UInt64(max(1, tb.denom))
-    return (info.ri_phys_footprint, cpuNs)
+    return Sample(
+        monotonicNs: DispatchTime.now().uptimeNanoseconds,
+        startTimeUs: startUs,
+        footprintBytes: info.ri_phys_footprint,
+        cpuNs: cpuNs
+    )
 }
 
 if settle > 0 { Thread.sleep(forTimeInterval: settle) }
-guard let startSample = sampleRUsage(pid) else {
-    fputs("ERROR: Unable to read proc_pid_rusage for pid \(pid)\n", stderr)
+guard let first = sampleProcess(pid) else {
+    fputs("ERROR: Unable to read process \(pid) at start of sampling window\n", stderr)
     exit(1)
 }
-let startWall = Date()
-var footprints: [Double] = [Double(startSample.footprintBytes) / 1_048_576.0]
-var lastSample = startSample
+let targetEndNs = first.monotonicNs + UInt64(max(0.0, duration) * 1_000_000_000.0)
+var footprints: [Double] = [Double(first.footprintBytes) / 1_048_576.0]
+var last = first
 
-while Date().timeIntervalSince(startWall) < duration {
+while DispatchTime.now().uptimeNanoseconds < targetEndNs {
     Thread.sleep(forTimeInterval: interval)
-    guard let cur = sampleRUsage(pid) else { break }
+    guard let cur = sampleProcess(pid), cur.startTimeUs == first.startTimeUs else {
+        fputs("ERROR: Target pid \(pid) exited or changed identity during sampling window\n", stderr)
+        exit(1)
+    }
     footprints.append(Double(cur.footprintBytes) / 1_048_576.0)
-    lastSample = cur
+    last = cur
 }
 
-let elapsedSec = max(0.001, Date().timeIntervalSince(startWall))
-let cpuDeltaSec = Double(lastSample.cpuNs - startSample.cpuNs) / 1_000_000_000.0
+guard footprints.count >= 2 || duration <= 0 else {
+    fputs("ERROR: Insufficient valid samples collected (\(footprints.count))\n", stderr)
+    exit(1)
+}
+let elapsedSec = max(0.001, Double(last.monotonicNs - first.monotonicNs) / 1_000_000_000.0)
+let cpuDeltaSec = Double(last.cpuNs &- first.cpuNs) / 1_000_000_000.0
 let cpuPct = (cpuDeltaSec / elapsedSec) * 100.0
 let sorted = footprints.sorted()
 let p50 = sorted[sorted.count / 2]

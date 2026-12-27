@@ -74,6 +74,19 @@ fi
 
 chmod +x "$MACOS_DIR/PiplyApp" "$MACOS_DIR/piply"
 
+for bin_check in "$MACOS_DIR/PiplyApp" "$MACOS_DIR/piply"; do
+    arch_out="$(lipo -archs "$bin_check")"
+    if [[ "$arch_out" != "arm64" ]]; then
+        echo "ERROR: Expected arm64-only binary at $bin_check, got '$arch_out'" >&2
+        exit 1
+    fi
+    minos_info="$(otool -l "$bin_check" | grep -A3 LC_BUILD_VERSION || true)"
+    if ! grep -q "minos 14.0" <<< "$minos_info"; then
+        echo "ERROR: Expected minos 14.0 at $bin_check" >&2
+        exit 1
+    fi
+done
+
 swift "$SCRIPT_DIR/make-icon.swift" "$RESOURCES_DIR/AppIcon.icns"
 swift - "$RESOURCES_DIR/AppIcon.icns" <<'SWIFT'
 import Foundation
