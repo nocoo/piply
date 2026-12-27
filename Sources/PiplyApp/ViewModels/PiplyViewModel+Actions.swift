@@ -9,14 +9,21 @@ struct TelemetrySample: Equatable, Sendable {
     let bandwidthMbps: Double
     let upBytesPerSec: Double
     let downBytesPerSec: Double
+    let deltaBytes: Int
 }
 
 struct InstanceTelemetryState: Equatable {
+    static let activeRateThresholdBps: Double = 4_096
+    static let recentWindowSeconds: Double = 10.0
+    static let recentWindowBytesThreshold: Int = 16_384
+    static let recentWindowMinAvgBps: Double = 1_024
+
     var metrics: CapabilityInvocationResult?
     var status: CapabilityInvocationResult?
     var sampledAt: Double = 0
     var upBytesPerSec: Double = 0
     var downBytesPerSec: Double = 0
+    var hasDeltaObservation = false
     var history: [TelemetrySample] = []
 
     var rttMs: Double? { metrics?.projected["rttMs"].flatMap { $0.double(at: []) } }
@@ -41,17 +48,64 @@ struct InstanceTelemetryState: Equatable {
         history.map(\.downBytesPerSec).max() ?? downBytesPerSec
     }
 
+    var recentWindowSamples: [TelemetrySample] {
+        guard sampledAt > 0 else { return [] }
+        let cutoff = sampledAt - Self.recentWindowSeconds
+        return history.filter { $0.timestamp >= cutoff }
+    }
+
+    var recentBytesTransferred: Int {
+        recentWindowSamples.reduce(0) { $0 + $1.deltaBytes }
+    }
+
+    var recentAverageDownBytesPerSec: Double {
+        let recent = recentWindowSamples
+        guard !recent.isEmpty else { return downBytesPerSec }
+        return recent.reduce(0.0) { $0 + $1.downBytesPerSec } / Double(recent.count)
+    }
+
+    var recentAverageUpBytesPerSec: Double {
+        let recent = recentWindowSamples
+        guard !recent.isEmpty else { return upBytesPerSec }
+        return recent.reduce(0.0) { $0 + $1.upBytesPerSec } / Double(recent.count)
+    }
+
+    /// True only when recent local observations show meaningful traffic above keepalive noise.
+    var hasActiveTraffic: Bool {
+        guard hasDeltaObservation else { return false }
+        let instantTotal = downBytesPerSec + upBytesPerSec
+        if instantTotal >= Self.activeRateThresholdBps { return true }
+        let recentAvg = recentAverageDownBytesPerSec + recentAverageUpBytesPerSec
+        return recentBytesTransferred >= Self.recentWindowBytesThreshold
+            && recentAvg >= Self.recentWindowMinAvgBps
+    }
+
+    var effectiveDownBytesPerSec: Double {
+        downBytesPerSec >= Self.recentWindowMinAvgBps ? downBytesPerSec : recentAverageDownBytesPerSec
+    }
+
+    var effectiveUpBytesPerSec: Double {
+        upBytesPerSec >= Self.recentWindowMinAvgBps ? upBytesPerSec : recentAverageUpBytesPerSec
+    }
+
     mutating func mergeHistory(from previous: InstanceTelemetryState?, now: Double) {
         sampledAt = now
         var samples = previous?.history ?? []
+        var intervalBytes = 0
         if let prev = previous,
            prev.sampledAt > 0,
            now > prev.sampledAt,
            let curUp = bytesUp, let prevUp = prev.bytesUp,
            let curDown = bytesDown, let prevDown = prev.bytesDown {
             let dt = now - prev.sampledAt
-            upBytesPerSec = curUp >= prevUp ? Double(curUp - prevUp) / dt : 0
-            downBytesPerSec = curDown >= prevDown ? Double(curDown - prevDown) / dt : 0
+            let dUp = curUp >= prevUp ? curUp - prevUp : 0
+            let dDown = curDown >= prevDown ? curDown - prevDown : 0
+            upBytesPerSec = Double(dUp) / dt
+            downBytesPerSec = Double(dDown) / dt
+            intervalBytes = dUp + dDown
+            hasDeltaObservation = true
+        } else {
+            hasDeltaObservation = previous?.hasDeltaObservation ?? false
         }
         if let rtt = rttMs {
             samples.append(TelemetrySample(
@@ -60,7 +114,8 @@ struct InstanceTelemetryState: Equatable {
                 lossPct: lossPct ?? 0,
                 bandwidthMbps: bandwidthMbps ?? 0,
                 upBytesPerSec: upBytesPerSec,
-                downBytesPerSec: downBytesPerSec
+                downBytesPerSec: downBytesPerSec,
+                deltaBytes: intervalBytes
             ))
             if samples.count > 24 { samples.removeFirst(samples.count - 24) }
         }

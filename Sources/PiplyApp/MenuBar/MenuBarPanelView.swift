@@ -2,7 +2,7 @@ import PiplyCore
 import SwiftUI
 
 struct MenuBarPanelView: View {
-    static let width: CGFloat = 396
+    static let width: CGFloat = 416
 
     @Bindable var viewModel: PiplyViewModel
     let onOpenWorkspace: (WorkspaceTab) -> Void
@@ -16,11 +16,11 @@ struct MenuBarPanelView: View {
 
     private var summarySubtitle: String {
         let total = viewModel.snapshots.count
-        guard total > 0 else { return "No endpoints configured" }
+        guard total > 0 else { return "No endpoints" }
         let running = viewModel.runningCount
-        if running == total { return "All \(total) endpoints running" }
-        if running == 0 { return "\(total) endpoints idle" }
-        return "\(running) of \(total) running"
+        if running == total { return "All \(total) running" }
+        if running == 0 { return "\(total) idle" }
+        return "\(running)/\(total) running"
     }
 
     var body: some View {
@@ -119,7 +119,7 @@ struct MenuBarPanelView: View {
                 Text(
                     total == 0
                         ? "Add a plugin endpoint to begin"
-                        : "\(streamCount) stream-ready · Loopback local manager"
+                        : "\(streamCount) stream-ready · Local SOCKS5"
                 )
                 .font(PiplyTheme.caption)
                 .foregroundStyle(.white.opacity(0.84))
@@ -297,90 +297,134 @@ private struct MenuBarInstanceCard: View {
 
     private var bottomRow: some View {
         HStack(spacing: 6) {
-            Button(action: onCopy) {
-                HStack(spacing: 4) {
-                    Text(snapshot.instance.socksEndpoint.displayString)
-                        .font(PiplyTheme.mono)
-                        .lineLimit(1)
-                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 9.5, weight: .semibold))
-                }
-                .foregroundStyle(copied ? PiplyTheme.success : PiplyTheme.detail)
-                .padding(.horizontal, 8)
-                .frame(height: 24)
-                .background(PiplyTheme.inset.opacity(0.62), in: Capsule())
-            }
-            .buttonStyle(PressFeedback())
-            .help("Copy socks5:// endpoint")
+            metricsCluster
+            Spacer(minLength: 4)
+            actionCluster
+        }
+    }
 
+    @ViewBuilder
+    private var metricsCluster: some View {
+        HStack(spacing: 6) {
             if let signal = snapshot.logSignal {
                 PiplyStatusPill(
                     text: signal.badge,
                     tint: signal.severity == .ok ? PiplyTheme.success : PiplyTheme.caution
                 )
+            } else if !isRunning {
+                PiplyStatusPill(text: snapshot.observedState.rawValue.capitalized, tint: statusColor)
             }
-            if let down = telemetry?.downBytesPerSec, down >= 1024 {
-                Text("↓\(Self.formatRate(down))")
-                    .font(PiplyTheme.mono.monospacedDigit())
-                    .foregroundStyle(PiplyTheme.accent)
-            } else if let rtt = telemetry?.rttMs, rtt > 0 {
+            if isRunning, let rtt = telemetry?.rttMs, rtt > 0 {
                 Text("\(Int(rtt.rounded()))ms")
                     .font(PiplyTheme.mono.monospacedDigit())
                     .foregroundStyle(PiplyTheme.detail)
-            } else if let rep = probeReport {
+            }
+            if isRunning, let tel = telemetry, tel.hasActiveTraffic {
+                liveTrafficBadges(tel)
+            } else if let rep = probeReport, !isRunning || telemetry?.rttMs == nil {
                 PiplyStatusPill(
-                    text: rep.isHealthy ? "OK" : "Fail",
+                    text: rep.isHealthy ? "Probe OK" : "Probe Fail",
                     tint: rep.isHealthy ? PiplyTheme.success : PiplyTheme.danger
                 )
             }
-            Spacer(minLength: 4)
-            if canSwitchExit, let exits = telemetry?.exits {
-                exitMenu(exits: exits)
+        }
+    }
+
+    private func liveTrafficBadges(_ tel: InstanceTelemetryState) -> some View {
+        let down = tel.effectiveDownBytesPerSec
+        let up = tel.effectiveUpBytesPerSec
+        let speedText = down >= up ? "↓\(Self.formatRate(down))" : "↑\(Self.formatRate(up))"
+        let loss = tel.lossPct ?? 0
+        let lossTint = loss > 2.0 ? PiplyTheme.danger : (loss > 0.2 ? PiplyTheme.caution : PiplyTheme.success)
+        return HStack(spacing: 5) {
+            Text(speedText)
+                .font(.system(size: 11, weight: .semibold, design: .monospaced).monospacedDigit())
+                .foregroundStyle(PiplyTheme.accent)
+            if tel.lossPct != nil {
+                Text(Self.formatLoss(loss))
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced).monospacedDigit())
+                    .foregroundStyle(lossTint)
             }
-            iconMicroButton(symbol: "antenna.radiowaves.left.and.right", help: "Probe SOCKS5", action: onProbe)
-            iconMicroButton(symbol: "doc.text", help: "View Logs", action: onOpenDetail)
+        }
+    }
+
+    private var actionCluster: some View {
+        HStack(spacing: 5) {
+            Button(action: onCopy) {
+                HStack(spacing: 3) {
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 9.5, weight: .semibold))
+                    Text(copied ? "Copied" : "Copy")
+                        .font(.system(size: 10.5, weight: .medium))
+                }
+                .foregroundStyle(copied ? PiplyTheme.success : PiplyTheme.detail)
+                .padding(.horizontal, 7)
+                .frame(height: 22)
+                .background(PiplyTheme.inset.opacity(0.76), in: Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(PressFeedback())
+            .help("Copy socks5://\(snapshot.instance.socksEndpoint.displayString)")
+
+            Button(action: onOpenDetail) {
+                Text("Logs")
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(PiplyTheme.detail)
+                    .padding(.horizontal, 7)
+                    .frame(height: 22)
+                    .background(PiplyTheme.inset.opacity(0.76), in: Capsule())
+                    .contentShape(Capsule())
+            }
+            .buttonStyle(PressFeedback())
+            .help("Open instance details and logs")
+
+            moreActionsMenu
+        }
+    }
+
+    private var moreActionsMenu: some View {
+        Menu {
+            Button { onProbe() } label: {
+                Label("Probe SOCKS5", systemImage: "antenna.radiowaves.left.and.right")
+            }
             if isRunning {
-                iconMicroButton(symbol: "arrow.clockwise", help: "Restart Instance", action: onRestart)
+                Button { onRestart() } label: {
+                    Label("Restart Instance", systemImage: "arrow.clockwise")
+                }
             }
-        }
-    }
-
-    private func iconMicroButton(symbol: String, help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 11.5, weight: .semibold))
-                .foregroundStyle(PiplyTheme.detail)
-                .frame(width: 26, height: 26)
-                .background(PiplyTheme.inset.opacity(0.76), in: Circle())
-                .contentShape(Circle())
-        }
-        .buttonStyle(PressFeedback())
-        .help(help)
-    }
-
-    private func exitMenu(exits: [String]) -> some View {
-        let active = telemetry?.activeExit ?? exits.first ?? ""
-        return Menu {
-            ForEach(exits, id: \.self) { name in
-                Button { onSwitchExit(name) } label: {
-                    if name == active { Label(name, systemImage: "checkmark") } else { Text(name) }
+            if canSwitchExit, let exits = telemetry?.exits {
+                Divider()
+                Menu("Switch Exit") {
+                    let active = telemetry?.activeExit ?? exits.first ?? ""
+                    ForEach(exits, id: \.self) { name in
+                        Button { onSwitchExit(name) } label: {
+                            if name == active { Label(name, systemImage: "checkmark") } else { Text(name) }
+                        }
+                    }
                 }
             }
         } label: {
-            Text(active)
-                .font(PiplyTheme.micro)
-                .lineLimit(1)
-                .padding(.horizontal, 8)
-                .frame(height: 24)
-                .background(PiplyTheme.inset, in: Capsule())
+            Image(systemName: "ellipsis")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(PiplyTheme.detail)
+                .frame(width: 22, height: 22)
+                .background(PiplyTheme.inset.opacity(0.76), in: Circle())
+                .contentShape(Circle())
         }
         .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
         .fixedSize()
+        .help("More actions")
     }
 
     private static func formatRate(_ bps: Double) -> String {
         if bps < 1_048_576 { return String(format: "%.0fK/s", bps / 1024) }
         return String(format: "%.1fM/s", bps / 1_048_576)
+    }
+
+    private static func formatLoss(_ loss: Double) -> String {
+        if loss < 0.05 { return "0% loss" }
+        return String(format: "%.1f%% loss", loss)
     }
 
     private var statusColor: Color {

@@ -271,10 +271,13 @@ final class PiplyViewModel {
             let epoch = visibilityEpoch
             refreshStaticState()
             refreshTask = Task { @MainActor [weak self] in
+                var firstTick = true
                 while !Task.isCancelled {
                     guard let self, self.isUIVisible, self.visibilityEpoch == epoch else { break }
                     await self.runTelemetryBatch(expectedEpoch: epoch)
-                    try? await Task.sleep(for: .milliseconds(2500))
+                    let intervalMs = firstTick ? 1200 : 2000
+                    firstTick = false
+                    try? await Task.sleep(for: .milliseconds(intervalMs))
                 }
             }
         } else {

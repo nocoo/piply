@@ -39,10 +39,21 @@ struct InstanceSelectorCard: View {
                         .truncationMode(.middle)
                 }
                 HStack(spacing: 6) {
-                    Text(snapshot.instance.socksEndpoint.displayString)
+                    Text(":\(snapshot.instance.socksEndpoint.port)")
                         .font(PiplyTheme.mono)
                         .foregroundStyle(PiplyTheme.detail)
-                        .lineLimit(1)
+                    if let tel = telemetry, tel.hasActiveTraffic {
+                        let down = tel.effectiveDownBytesPerSec
+                        let up = tel.effectiveUpBytesPerSec
+                        Text(down >= up ? "↓\(Self.compactRate(down))" : "↑\(Self.compactRate(up))")
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced).monospacedDigit())
+                            .foregroundStyle(PiplyTheme.accent)
+                        if let loss = tel.lossPct {
+                            Text(loss < 0.05 ? "0%" : String(format: "%.1f%%", loss))
+                                .font(.system(size: 10, design: .monospaced).monospacedDigit())
+                                .foregroundStyle(loss > 2 ? PiplyTheme.danger : PiplyTheme.detail)
+                        }
+                    }
                     Spacer(minLength: 4)
                     if let sig = snapshot.logSignal {
                         Text(sig.badge)
@@ -69,6 +80,11 @@ struct InstanceSelectorCard: View {
         }
         .buttonStyle(PressFeedback())
         .onHover { hovered = $0 }
+    }
+
+    private static func compactRate(_ bps: Double) -> String {
+        if bps < 1_048_576 { return String(format: "%.0fK/s", bps / 1024) }
+        return String(format: "%.1fM/s", bps / 1_048_576)
     }
 }
 
@@ -116,9 +132,19 @@ struct InstanceHealthGroup: View {
 
     private func telemetryPrimaryRow(telemetry: InstanceTelemetryState, rttMs: Double) -> some View {
         let jitter = telemetry.jitterMs.map { "+\(Int($0.rounded()))ms" } ?? "baseline"
+        let active = telemetry.hasActiveTraffic
         let loss = telemetry.lossPct ?? 0
-        let lossTint = loss > 2 ? PiplyTheme.danger : (loss > 0.2 ? PiplyTheme.caution : PiplyTheme.success)
-        let speedText = "↓ \(formatRate(telemetry.downBytesPerSec)) · ↑ \(formatRate(telemetry.upBytesPerSec))"
+        let lossValue = active ? String(format: "%.2f%%", loss) : "—"
+        let lossSub = active ? lossStatus(loss) : "Low traffic"
+        let lossTint: Color = !active
+            ? PiplyTheme.muted
+            : (loss > 2 ? PiplyTheme.danger : (loss > 0.2 ? PiplyTheme.caution : PiplyTheme.success))
+        let speedValue = active
+            ? "↓ \(formatRate(telemetry.effectiveDownBytesPerSec)) · ↑ \(formatRate(telemetry.effectiveUpBytesPerSec))"
+            : "Idle"
+        let speedSub = active
+            ? "Peak ↓ \(formatRate(telemetry.peakDownBytesPerSec))"
+            : "No recent traffic"
         return HStack(spacing: 16) {
             metricCell(
                 title: "Latency / Jitter",
@@ -127,18 +153,13 @@ struct InstanceHealthGroup: View {
                 tint: PiplyTheme.accent
             )
             Divider().frame(height: 32)
-            metricCell(
-                title: "Packet Loss",
-                value: String(format: "%.2f%%", loss),
-                sub: lossStatus(loss),
-                tint: lossTint
-            )
+            metricCell(title: "Packet Loss", value: lossValue, sub: lossSub, tint: lossTint)
             Divider().frame(height: 32)
             metricCell(
                 title: "Live Speed",
-                value: speedText,
-                sub: "Peak ↓ \(formatRate(telemetry.peakDownBytesPerSec))",
-                tint: .primary
+                value: speedValue,
+                sub: speedSub,
+                tint: active ? .primary : PiplyTheme.muted
             )
             Spacer(minLength: 0)
         }
