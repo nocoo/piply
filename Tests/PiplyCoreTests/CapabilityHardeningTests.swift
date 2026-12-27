@@ -408,7 +408,8 @@ private extension CapabilityHardeningTests {
             pinnedConfigMode: "externalConfig",
             pinnedEndpointsResolved: true,
             pinnedMetricsEndpoint: instance.metricsEndpoint,
-            pinnedControlEndpoint: instance.controlEndpoint
+            pinnedControlEndpoint: instance.controlEndpoint,
+            executableSHA256: UpgradeAcceptanceStore.fileSHA256Hex(atPath: identity.executablePath)
         )
     }
 }

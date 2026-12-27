@@ -294,7 +294,8 @@ private extension CapabilityRound2Tests {
             pinnedConfigMode: "template",
             pinnedEndpointsResolved: true,
             pinnedMetricsEndpoint: inst.metricsEndpoint,
-            pinnedControlEndpoint: inst.controlEndpoint
+            pinnedControlEndpoint: inst.controlEndpoint,
+            executableSHA256: UpgradeAcceptanceStore.fileSHA256Hex(atPath: myId.executablePath)
         )
         try AtomicFileWriter.writePrivate(try JSONEncoder().encode(pidState), to: paths.pidStateURL(for: inst.id))
         let binSHA = try XCTUnwrap(UpgradeAcceptanceStore.fileSHA256Hex(atPath: myId.executablePath))
@@ -423,7 +424,8 @@ private extension CapabilityRound2Tests {
             pinnedConfigMode: "externalConfig",
             pinnedEndpointsResolved: true,
             pinnedMetricsEndpoint: nil,
-            pinnedControlEndpoint: controlPort.map { .loopbackTCP(HostPort(host: "127.0.0.1", port: $0)) }
+            pinnedControlEndpoint: controlPort.map { .loopbackTCP(HostPort(host: "127.0.0.1", port: $0)) },
+            executableSHA256: UpgradeAcceptanceStore.fileSHA256Hex(atPath: "/usr/bin/true")
         )
     }
 }

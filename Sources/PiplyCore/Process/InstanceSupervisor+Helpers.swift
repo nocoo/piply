@@ -167,16 +167,28 @@ extension InstanceSupervisor {
                 message: "SOCKS port \(instance.socksEndpoint.displayString) is already in use."
             )
         }
+        let exePath = prepared.spawnRequest.executablePath
+        // Hash & stat outside registry.lock right before spawn, then verify unchanged post-exec (R5-P1-04).
+        let preExeStat = Self.fileIdentityStat(atPath: exePath)
+        let preExeSHA = UpgradeAcceptanceStore.fileSHA256Hex(atPath: exePath)
         var (record, preIdentity) = try spawnGatedAndCommit(starting: starting, request: prepared.spawnRequest)
         let deadline = Date().addingTimeInterval(resolveReadinessTimeout(for: plugin))
         do {
             let liveAfter = try verifyPostExecIdentity(
                 pid: preIdentity.pid,
                 preIdentity: preIdentity,
-                expectedExecutable: prepared.spawnRequest.executablePath
+                expectedExecutable: exePath
             )
+            let postExeStat = Self.fileIdentityStat(atPath: exePath)
+            guard let preExeStat, let postExeStat, preExeStat == postExeStat, let preExeSHA else {
+                throw PiplyError(
+                    code: .requestConflict,
+                    message: "Executable '\(exePath)' changed during launch; retry start."
+                )
+            }
             record.executablePath = liveAfter.executablePath
             record.startTimeEpochUs = liveAfter.startTimeEpochUs
+            record.executableSHA256 = preExeSHA
             try writePidState(record)
             try verifyPostStartReadiness(
                 instance: instance,
@@ -189,6 +201,27 @@ extension InstanceSupervisor {
             try rollbackPostExec(identity: preIdentity, record: record, matchExecutable: false)
             throw error
         }
+    }
+
+    private struct FileIdentityStat: Equatable {
+        let dev: dev_t
+        let ino: ino_t
+        let size: off_t
+        let mtimeSec: Int
+        let mtimeNsec: Int
+    }
+
+    private static func fileIdentityStat(atPath path: String) -> FileIdentityStat? {
+        let resolved = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+        var info = stat()
+        guard stat(resolved, &info) == 0 else { return nil }
+        return FileIdentityStat(
+            dev: info.st_dev,
+            ino: info.st_ino,
+            size: info.st_size,
+            mtimeSec: info.st_mtimespec.tv_sec,
+            mtimeNsec: info.st_mtimespec.tv_nsec
+        )
     }
 
     private func spawnGatedAndCommit(

@@ -375,7 +375,8 @@ private extension CapabilityAndLeaseRound3Tests {
             pinnedConfigMode: mode,
             pinnedEndpointsResolved: launchId != nil,
             pinnedMetricsEndpoint: nil,
-            pinnedControlEndpoint: inst.controlEndpoint
+            pinnedControlEndpoint: inst.controlEndpoint,
+            executableSHA256: UpgradeAcceptanceStore.fileSHA256Hex(atPath: exe)
         )
     }
 }

@@ -120,6 +120,92 @@ final class SupervisorRound5Tests: XCTestCase {
         XCTAssertEqual(try sup.readPidState(instanceId: "d1")?.pid, pid)
     }
 
+    func testPreSpawnPromotionRecordsLaunchedDigestAndRollingReceipts() throws {
+        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
+        try paths.ensureDirectories()
+        let port = try FakeSOCKS5Fixture.allocateFreePort()
+        let binPath = root.appendingPathComponent("promo.py")
+        let binV2 = root.appendingPathComponent("promo-v2.py")
+        try FakeSOCKS5Fixture.writeScript(at: binPath, port: port)
+        try FakeSOCKS5Fixture.writeScript(at: binV2, port: port)
+        let v2Text = try String(contentsOf: binV2, encoding: .utf8) + "\n# promo-v2\n"
+        try AtomicFileWriter.writePrivate(Data(v2Text.utf8), to: binV2)
+        chmod(binV2.path, 0o700)
+        let v1SHA = try XCTUnwrap(UpgradeAcceptanceStore.fileSHA256Hex(atPath: binPath.path))
+        let v2SHA = try XCTUnwrap(UpgradeAcceptanceStore.fileSHA256Hex(atPath: binV2.path))
+        XCTAssertNotEqual(v1SHA, v2SHA)
+
+        try InstanceStore(paths: paths).create(makeInstance(id: "pr1", port: port, executable: binPath.path))
+        let sup = InstanceSupervisor(paths: paths, ownerTag: "app")
+        // Atomically promote v2 at binPath in beforeSpawnHook: launch MUST record v2's digest (R5-P1-04).
+        sup.beforeSpawnHook = {
+            _ = rename(binV2.path, binPath.path)
+        }
+        let started = try sup.start(instanceId: "pr1")
+        defer { try? sup.stop(instanceId: "pr1") }
+        XCTAssertEqual(started.executableSHA256, v2SHA)
+
+        try assertRollingReceiptsAndDisplayGate(
+            paths: paths,
+            binPath: binPath.path,
+            port: port,
+            v1SHA: v1SHA,
+            v2SHA: v2SHA,
+            started: started
+        )
+    }
+
+    // swiftlint:disable:next function_parameter_count
+    private func assertRollingReceiptsAndDisplayGate(
+        paths: ConfigPaths,
+        binPath: String,
+        port: Int,
+        v1SHA: String,
+        v2SHA: String,
+        started: RuntimePidState
+    ) throws {
+        let yamabiko = try PluginRegistry(paths: paths).loadPlugin(id: "yamabiko")
+        let store = UpgradeAcceptanceStore(paths: paths)
+        for sha in [v1SHA, v2SHA] {
+            try store.saveReceipt(UpgradeAcceptanceReceipt(
+                pluginId: "yamabiko",
+                candidatePath: binPath,
+                candidateSHA256: sha,
+                manifestSHA256: yamabiko.manifestSHA256,
+                wireVersion: "8",
+                versionHeader: "yamabiko test wire=8"
+            ))
+        }
+        let engine = CapabilityEngine(acceptanceStore: store)
+        let inst = InstanceDefinition(
+            id: "pr1",
+            name: "PR1",
+            pluginId: "yamabiko",
+            configSource: .template(TemplateConfigSource(variables: [:])),
+            socksEndpoint: HostPort(host: "127.0.0.1", port: port),
+            controlEndpoint: .loopbackTCP(HostPort(host: "127.0.0.1", port: 47999))
+        )
+        var v1State = started
+        v1State.manifestSHA256 = yamabiko.manifestSHA256
+        v1State.pinnedControlEndpoint = inst.controlEndpoint
+        v1State.executableSHA256 = v1SHA
+        let check: (RuntimePidState) -> Bool? = { state in
+            engine.availableCapabilities(
+                plugin: yamabiko,
+                instance: inst,
+                hasVerifiedIdentity: true,
+                pinnedState: state
+            ).first { $0.operationId == "exits.select" }?.supported
+        }
+        XCTAssertEqual(check(v1State), true)
+        var noDigest = v1State
+        noDigest.executableSHA256 = nil
+        XCTAssertEqual(check(noDigest), false)
+        var badManifest = v1State
+        badManifest.manifestSHA256 = "stale-manifest"
+        XCTAssertEqual(check(badManifest), false)
+    }
+
     private func makeInstance(id: String, port: Int, executable: String) -> InstanceDefinition {
         InstanceDefinition(
             id: id,

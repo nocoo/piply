@@ -133,7 +133,7 @@ public struct InstanceLaunchBuilder: Sendable {
             pinnedEndpointsResolved: true,
             pinnedMetricsEndpoint: instance.metricsEndpoint,
             pinnedControlEndpoint: instance.controlEndpoint,
-            executableSHA256: UpgradeAcceptanceStore.fileSHA256Hex(atPath: meta.exePath)
+            executableSHA256: nil
         )
     }
 

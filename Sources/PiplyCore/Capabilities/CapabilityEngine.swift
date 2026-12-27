@@ -242,11 +242,15 @@ extension CapabilityEngine {
             )
         }
         if plugin.manifest.requiresMutationAcceptance == true {
+            guard let pinnedExeSHA = pinned.executableSHA256, !pinnedExeSHA.isEmpty else {
+                let msg = "Running launch for '\(instanceId)' lacks executable digest; restart required."
+                throw PiplyError(code: .capabilityUnsupported, message: msg)
+            }
             guard let store = acceptanceStore,
                   store.isVerifiedForMutations(
                       plugin: plugin,
                       executablePath: pinned.expectedExecutablePath,
-                      pinnedExecutableSHA256: pinned.executableSHA256,
+                      pinnedExecutableSHA256: pinnedExeSHA,
                       verifyLiveDiskHash: true
                   ) else {
                 let msg = "Candidate binary/manifest for '\(plugin.manifest.id)' lacks verified acceptance receipt."
@@ -255,7 +259,7 @@ extension CapabilityEngine {
         }
     }
 
-    /// Evaluates mutation readiness & acceptance ONCE per instance refresh (no per-op binary re-hashing).
+    /// Evaluates mutation readiness, manifest contract & acceptance ONCE per instance refresh (R5-P1-04/R5-P2-02).
     func computeMutationAvailabilityGate(
         plugin: LoadedPlugin,
         hasVerifiedIdentity: Bool,
@@ -272,13 +276,19 @@ extension CapabilityEngine {
               pinned.executablePath != nil else {
             return (false, "Incomplete or inactive launch metadata; restart required for control mutations.")
         }
+        guard pinned.manifestSHA256 == plugin.manifestSHA256 && pinned.pluginSource == plugin.source else {
+            return (false, "Running generation uses a different plugin manifest; restart required.")
+        }
         if plugin.manifest.requiresMutationAcceptance == true {
+            guard let pinnedExeSHA = pinned.executableSHA256, !pinnedExeSHA.isEmpty else {
+                return (false, "Running launch lacks executable digest; restart required for control mutations.")
+            }
             guard let store = acceptanceStore,
                   store.isVerifiedForMutations(
                       plugin: plugin,
                       executablePath: pinned.expectedExecutablePath,
-                      pinnedExecutableSHA256: pinned.executableSHA256,
-                      verifyLiveDiskHash: pinned.executableSHA256 == nil
+                      pinnedExecutableSHA256: pinnedExeSHA,
+                      verifyLiveDiskHash: false
                   ) else {
                 return (false, "Candidate binary/manifest not verified by upgrade acceptance receipt.")
             }

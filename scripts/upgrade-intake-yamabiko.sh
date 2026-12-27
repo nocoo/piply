@@ -194,14 +194,22 @@ MANIFEST_SHA="$CANARY_MANIFEST_SHA"
 SHA256="$CANARY_EXE_SHA"
 
 OUT_PATH="${ACCEPTANCE_OUT:-${CONFIG_DIR%/}/accepted-upgrades.json}"
+OUT_DIR="$(dirname "$OUT_PATH")"
+if [[ ! -d "$OUT_DIR" ]]; then
+    mkdir -p "$OUT_DIR"
+    chmod 700 "$OUT_DIR"
+fi
 GENERATED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 TMP_OUT="${OUT_PATH}.tmp.$$"
 EXISTING_ENTRIES='{}'
+EXISTING_RETAINED='{}'
 if [[ -f "$OUT_PATH" ]]; then
     EXISTING_ENTRIES="$(jq -c '.entries // {}' "$OUT_PATH" 2>/dev/null || echo '{}')"
+    EXISTING_RETAINED="$(jq -c '.retained // {}' "$OUT_PATH" 2>/dev/null || echo '{}')"
 fi
 jq -n \
     --argjson prev "$EXISTING_ENTRIES" \
+    --argjson prevRetained "$EXISTING_RETAINED" \
     --arg bin "$CANON_BIN" \
     --arg sha "$SHA256" \
     --arg msha "$MANIFEST_SHA" \
@@ -210,7 +218,13 @@ jq -n \
     --arg lid "$CANARY_LAUNCH_ID" \
     --argjson gen "$CANARY_GEN" \
     --arg ts "$GENERATED_AT" '
-    {
+    ($prev.yamabiko // null) as $old
+    | ($prevRetained.yamabiko // []) as $oldRet
+    | (if ($old != null and ($old.candidateSHA256 | ascii_downcase) != ($sha | ascii_downcase))
+       then ([$old] + ($oldRet | map(select((.candidateSHA256 | ascii_downcase) != ($old.candidateSHA256 | ascii_downcase)))))[:2]
+       else $oldRet[:2]
+       end) as $nextRet
+    | {
         schemaVersion: 1,
         entries: ($prev + {
             yamabiko: {
@@ -226,7 +240,8 @@ jq -n \
                 l2WritesVerified: true,
                 verifiedAt: $ts
             }
-        })
+        }),
+        retained: (if ($nextRet | length) > 0 then ($prevRetained + { yamabiko: $nextRet }) else $prevRetained end)
     }
 ' > "$TMP_OUT"
 chmod 600 "$TMP_OUT"
