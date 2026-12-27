@@ -7,6 +7,8 @@ struct MenuBarPanelView: View {
     @Bindable var viewModel: PiplyViewModel
     let onOpenWorkspace: (WorkspaceTab) -> Void
     let onAddInstance: () -> Void
+    let onOpenLogs: (String) -> Void
+    let onRequestExternalConfirm: @MainActor () -> Void
     let onQuit: () -> Void
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
@@ -96,11 +98,14 @@ struct MenuBarPanelView: View {
                             onProbe: { viewModel.probeInstance(snap.instance.id) },
                             onRestart: { viewModel.restartInstance(snap.instance.id) },
                             onOpenDetail: {
-                                viewModel.selectedInstanceId = snap.instance.id
-                                onOpenWorkspace(.instances)
+                                onOpenLogs(snap.instance.id)
                             },
                             onSwitchExit: { exitName in
-                                viewModel.switchExit(instanceId: snap.instance.id, exitName: exitName)
+                                viewModel.requestExitSwitch(
+                                    instanceId: snap.instance.id,
+                                    exitName: exitName,
+                                    onNeedsConfirmation: onRequestExternalConfirm
+                                )
                             }
                         )
                     }

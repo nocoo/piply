@@ -47,7 +47,7 @@ final class PiplyCLIE2ETests: XCTestCase {
         let skill = try runProcess(executable: link.path, arguments: ["--config-dir", cfgDir, "--skill"], cwd: "/tmp")
         XCTAssertEqual(skill.exitCode, 0)
         XCTAssertTrue(skill.stdout.contains("piply ls --json"))
-        XCTAssertFalse(skill.stdout.lowercased().contains("flclash"))
+        XCTAssertTrue(skill.stdout.contains("SOCKS5"))
 
         let plist = try runProcess(
             executable: link.path,
@@ -57,6 +57,25 @@ final class PiplyCLIE2ETests: XCTestCase {
         XCTAssertEqual(plist.exitCode, 0)
         XCTAssertTrue(plist.stdout.contains("\"id\":\"yamabiko\""))
         XCTAssertTrue(plist.stdout.contains("\"id\":\"ssh-socks\""))
+
+        // Verify piply-yamabiko SKILL.md external registration example (--config-file) and 5-key envelope (P2-18/P3-01).
+        let extCfg = root.appendingPathComponent("skill-ext.toml")
+        try Data("socks-listen = \"127.0.0.1:48199\"\n".utf8).write(to: extCfg)
+        chmod(extCfg.path, 0o600)
+        let extAdd = try runProcess(
+            executable: link.path,
+            arguments: [
+                "--config-dir", cfgDir, "add", "--id", "skill-ext", "--plugin", "yamabiko",
+                "--config-mode", "external", "--config-file", extCfg.path,
+                "--socks", "127.0.0.1:48199", "--bind-policy", "loopbackOnly", "--json"
+            ],
+            cwd: "/tmp"
+        )
+        XCTAssertEqual(extAdd.exitCode, 0, extAdd.stderr)
+        let extObj = try XCTUnwrap(
+            try JSONSerialization.jsonObject(with: Data(extAdd.stdout.utf8)) as? [String: Any]
+        )
+        XCTAssertEqual(Set(extObj.keys), Set(["ok", "command", "generatedAt", "data", "error"]))
     }
 
     func testPackagedCLIOnlineHeadlessOwnerFullLifecycleSocks5EchoAndL2Control() throws {
@@ -90,7 +109,7 @@ final class PiplyCLIE2ETests: XCTestCase {
         XCTAssertEqual(startRes.exitCode, 0, startRes.stderr)
         defer { _ = try? runCLI(bin: bin, configDir: cfgDir.path, args: ["stop", "e2e1", "--json"]) }
 
-        XCTAssertTrue(waitForTCPPort(socksPort, timeoutSec: 3.0))
+        // Start establishes SOCKS5 readiness before returning: probe succeeds immediately with zero wait (P1-01/P2-17).
         let probe = try runCLI(bin: bin, configDir: cfgDir.path, args: [
             "probe", "e2e1", "--echo-target", "127.0.0.1:\(echoPort)", "--json"
         ])

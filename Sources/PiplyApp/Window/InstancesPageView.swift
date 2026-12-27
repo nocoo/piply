@@ -2,17 +2,11 @@ import PiplyCore
 import SwiftUI
 
 struct InstancesPageView: View {
-    private struct PendingFlowCut {
-        let instanceId: String
-        let pattern: String
-        let scope: String
-    }
-
     @Bindable var viewModel: PiplyViewModel
     @State private var showEditor = false
     @State private var editingInstance: InstanceDefinition?
     @State private var cutPattern = ""
-    @State private var pendingCutConfirmation: PendingFlowCut?
+    @State private var pendingRemoveInstanceId: String?
 
     private var selectedSnapshot: InstanceRuntimeSnapshot? {
         viewModel.snapshots.first { $0.instance.id == viewModel.selectedInstanceId } ?? viewModel.snapshots.first
@@ -24,36 +18,99 @@ struct InstancesPageView: View {
             Divider()
             detailColumn
         }
+        .onAppear(perform: consumePendingIntents)
+        .onChange(of: viewModel.pendingAddInstanceEditor) { _, _ in consumePendingIntents() }
+        .onChange(of: viewModel.pendingOpenLogsForInstanceId) { _, _ in consumePendingIntents() }
         .sheet(isPresented: $showEditor) {
             InstanceEditorSheet(
                 plugins: viewModel.plugins,
                 existing: editingInstance,
-                onSave: { def in
-                    viewModel.saveInstance(def)
-                    showEditor = false
+                onSave: { def, isNew, done in
+                    viewModel.saveInstance(def, isNew: isNew) { result in
+                        done(result)
+                        if case .success = result {
+                            showEditor = false
+                        }
+                    }
                 },
                 onCancel: { showEditor = false }
             )
         }
         .alert(
-            "Confirm Group Flow Cut",
+            "Confirm Instance Removal",
             isPresented: Binding(
-                get: { pendingCutConfirmation != nil },
-                set: { if !$0 { pendingCutConfirmation = nil } }
+                get: { pendingRemoveInstanceId != nil },
+                set: { if !$0 { pendingRemoveInstanceId = nil } }
             )
         ) {
-            Button("Cancel", role: .cancel) { pendingCutConfirmation = nil }
-            Button("Close Matching Flows", role: .destructive) {
-                if let pending = pendingCutConfirmation {
-                    viewModel.cutFlowsByName(instanceId: pending.instanceId, pattern: pending.pattern)
-                }
-                pendingCutConfirmation = nil
+            Button("Cancel", role: .cancel) { pendingRemoveInstanceId = nil }
+            Button("Stop & Remove", role: .destructive) {
+                if let id = pendingRemoveInstanceId { viewModel.deleteInstance(id) }
+                pendingRemoveInstanceId = nil
             }
         } message: {
-            if let pending = pendingCutConfirmation {
-                Text("Pattern '\(pending.pattern)': \(pending.scope)")
+            if let id = pendingRemoveInstanceId {
+                Text("Stop instance '\(id)' (if running) and remove its definition from Piply?")
             }
         }
+        .alert(
+            "Confirm External Config Switch",
+            isPresented: Binding(
+                get: { viewModel.pendingExitSwitchPlan != nil },
+                set: { if !$0 { viewModel.pendingExitSwitchPlan = nil } }
+            )
+        ) {
+            Button("Cancel", role: .cancel) { viewModel.pendingExitSwitchPlan = nil }
+            Button("Switch Exit", role: .destructive) {
+                if let plan = viewModel.pendingExitSwitchPlan {
+                    viewModel.executeConfirmedExitSwitch(plan: plan, confirmedExternalWrite: true)
+                }
+            }
+        } message: {
+            if let plan = viewModel.pendingExitSwitchPlan {
+                Text("Switching '\(plan.instanceId)' to '\(plan.exitName)' may modify its external configuration file.")
+            }
+        }
+        .alert(
+            "Confirm Group Flow Cut",
+            isPresented: Binding(
+                get: { viewModel.pendingFlowCutPlan != nil },
+                set: { if !$0 { viewModel.pendingFlowCutPlan = nil } }
+            )
+        ) {
+            Button("Cancel", role: .cancel) { viewModel.pendingFlowCutPlan = nil }
+            Button("Close Matching Flows", role: .destructive) {
+                if let plan = viewModel.pendingFlowCutPlan {
+                    viewModel.executeConfirmedFlowCut(plan: plan)
+                }
+            }
+        } message: {
+            if let plan = viewModel.pendingFlowCutPlan {
+                Text(flowCutConfirmationMessage(plan))
+            }
+        }
+    }
+
+    private func consumePendingIntents() {
+        if viewModel.pendingAddInstanceEditor {
+            viewModel.pendingAddInstanceEditor = false
+            if !viewModel.plugins.isEmpty {
+                editingInstance = nil
+                showEditor = true
+            }
+        }
+        if let logTarget = viewModel.pendingOpenLogsForInstanceId {
+            viewModel.pendingOpenLogsForInstanceId = nil
+            viewModel.selectedInstanceId = logTarget
+            viewModel.loadLogs(logTarget)
+        }
+    }
+
+    private func flowCutConfirmationMessage(_ plan: FlowCutPlan) -> String {
+        let preview = plan.matchedRows.prefix(5).map { "\($0.name) (\($0.matchKind))" }.joined(separator: ", ")
+        let previewPart = preview.isEmpty ? "No currently listed active matches." : "Matches: \(preview)"
+        return "Pattern '\(plan.pattern)': \(plan.exactMatchCount) exact, \(plan.suffixMatchCount) suffix. "
+            + "\(plan.scopeDescription) \(previewPart)"
     }
 
     private var listColumn: some View {
@@ -66,6 +123,7 @@ struct InstancesPageView: View {
                     showEditor = true
                 }
                 .buttonStyle(PiplyButtonStyle(role: .primary, compact: true))
+                .disabled(viewModel.plugins.isEmpty)
             }
             .padding(.horizontal, 14)
             .padding(.top, 18)
@@ -126,12 +184,14 @@ struct InstancesPageView: View {
             }
         } else {
             VStack(spacing: 10) {
-                Text("Select or create a SOCKS5 instance").font(PiplyTheme.heading)
+                Text(viewModel.plugins.isEmpty ? "No plugins discovered" : "Select or create a SOCKS5 instance")
+                    .font(PiplyTheme.heading)
                 Button("Add Instance") {
                     editingInstance = nil
                     showEditor = true
                 }
                 .buttonStyle(PiplyButtonStyle(role: .primary))
+                .disabled(viewModel.plugins.isEmpty)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -139,6 +199,7 @@ struct InstancesPageView: View {
 
     private func headerControls(for snap: InstanceRuntimeSnapshot) -> some View {
         let isRunning = snap.observedState == .running
+        let busy = viewModel.busyInstanceIds.contains(snap.instance.id)
         return HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(snap.instance.name).font(PiplyTheme.title)
@@ -157,13 +218,16 @@ struct InstancesPageView: View {
                 }
             }
             .buttonStyle(PiplyButtonStyle(role: isRunning ? .caution : .primary, compact: true))
+            .disabled(busy)
             Button("Edit") {
                 editingInstance = snap.instance
                 showEditor = true
             }
             .buttonStyle(PiplyButtonStyle(role: .secondary, compact: true))
-            Button("Remove") { viewModel.deleteInstance(snap.instance.id) }
+            .disabled(busy)
+            Button("Remove") { pendingRemoveInstanceId = snap.instance.id }
                 .buttonStyle(PiplyButtonStyle(role: .destructive, compact: true))
+                .disabled(busy)
         }
     }
 
@@ -188,8 +252,10 @@ struct InstancesPageView: View {
             }
         }
     }
+}
 
-    private func stageBadge(_ label: String, _ status: SOCKS5StageStatus) -> some View {
+private extension InstancesPageView {
+    func stageBadge(_ label: String, _ status: SOCKS5StageStatus) -> some View {
         let tint: Color = switch status {
         case .ok: PiplyTheme.success
         case .authRequired: PiplyTheme.caution
@@ -205,7 +271,7 @@ struct InstancesPageView: View {
     }
 
     @ViewBuilder
-    private func dynamicCapabilitySection(for snap: InstanceRuntimeSnapshot) -> some View {
+    func dynamicCapabilitySection(for snap: InstanceRuntimeSnapshot) -> some View {
         let caps = viewModel.capabilitiesByInstance[snap.instance.id] ?? []
         let telemetry = viewModel.telemetryByInstance[snap.instance.id]
         if !caps.isEmpty {
@@ -218,7 +284,7 @@ struct InstancesPageView: View {
                             options: exits.map { ($0, $0) },
                             selection: Binding(
                                 get: { telemetry?.activeExit ?? exits[0] },
-                                set: { viewModel.switchExit(instanceId: snap.instance.id, exitName: $0) }
+                                set: { viewModel.requestExitSwitch(instanceId: snap.instance.id, exitName: $0) }
                             ),
                             compact: true
                         )
@@ -228,6 +294,10 @@ struct InstancesPageView: View {
                 }
                 if let cutCap = caps.first(where: { $0.operationId == "flows.cutByName" && $0.supported }) {
                     cutFlowsRow(for: snap, capability: cutCap)
+                    Divider().opacity(0.4)
+                }
+                if let flowErr = viewModel.flowsErrorByInstance[snap.instance.id] {
+                    PreferenceRow(title: "Flows Status", subtitle: flowErr) { EmptyView() }
                     Divider().opacity(0.4)
                 }
                 if let schema = telemetry?.metrics?.schemaSummary, !schema.isEmpty {
@@ -242,7 +312,7 @@ struct InstancesPageView: View {
         }
     }
 
-    private func cutFlowsRow(for snap: InstanceRuntimeSnapshot, capability: CapabilityAvailability) -> some View {
+    func cutFlowsRow(for snap: InstanceRuntimeSnapshot, capability: CapabilityAvailability) -> some View {
         let scope = capability.matchScopeDescription ?? "Matches exact host and dot-prefixed suffixes."
         return PreferenceRow(title: "Cut Flows by Name", subtitle: scope) {
             HStack(spacing: 6) {
@@ -252,14 +322,14 @@ struct InstancesPageView: View {
                 Button("Cut") {
                     let pat = cutPattern.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !pat.isEmpty else { return }
-                    pendingCutConfirmation = PendingFlowCut(instanceId: snap.instance.id, pattern: pat, scope: scope)
+                    viewModel.requestFlowCut(instanceId: snap.instance.id, pattern: pat)
                 }
                 .buttonStyle(PiplyButtonStyle(role: .caution, compact: true))
             }
         }
     }
 
-    private func logsSection(for snap: InstanceRuntimeSnapshot) -> some View {
+    func logsSection(for snap: InstanceRuntimeSnapshot) -> some View {
         PreferenceGroup(title: "Redacted Bounded Logs") {
             PreferenceRow(title: "Single Log Sink", subtitle: viewModel.paths.logFileURL(for: snap.instance.id).path) {
                 Button("Reload Logs") { viewModel.loadLogs(snap.instance.id) }

@@ -9,6 +9,7 @@ enum LoginRegistrationStatus: String {
     case requiresApproval = "Requires Approval in System Settings"
     case notRegistered = "Disabled"
     case unsupportedInDevBuild = "Available only in Piply.app bundle"
+    case isolatedInTestMode = "Disabled in test mode"
 }
 
 enum CLISymlinkState: Equatable {
@@ -18,6 +19,7 @@ enum CLISymlinkState: Equatable {
     case conflictFile(path: String)
     case conflictDirectory(path: String)
     case inspectionFailed(path: String, error: String)
+    case isolatedInTestMode
 
     var summaryText: String {
         switch self {
@@ -33,13 +35,15 @@ enum CLISymlinkState: Equatable {
             return "Conflict: directory exists at \(path)"
         case let .inspectionFailed(path, error):
             return "Unable to inspect \(path): \(error)"
+        case .isolatedInTestMode:
+            return "Isolated (PIPLY_TEST_MODE=1)"
         }
     }
 
     var canInstallSafely: Bool {
         switch self {
         case .missing, .piplyOwned: return true
-        case .foreignSymlink, .conflictFile, .conflictDirectory, .inspectionFailed: return false
+        case .foreignSymlink, .conflictFile, .conflictDirectory, .inspectionFailed, .isolatedInTestMode: return false
         }
     }
 }
@@ -48,11 +52,16 @@ enum CLISymlinkState: Equatable {
 final class LoginItemService {
     static let shared = LoginItemService()
 
+    private static var isTestMode: Bool {
+        ProcessInfo.processInfo.environment["PIPLY_TEST_MODE"] == "1"
+    }
+
     private var isAppBundle: Bool {
         Bundle.main.bundleURL.pathExtension == "app"
     }
 
     func currentStatus() -> LoginRegistrationStatus {
+        if Self.isTestMode { return .isolatedInTestMode }
         guard isAppBundle else { return .unsupportedInDevBuild }
         switch SMAppService.mainApp.status {
         case .enabled: return .enabled
@@ -62,6 +71,9 @@ final class LoginItemService {
     }
 
     func apply(enabled: Bool) -> Result<LoginRegistrationStatus, PiplyError> {
+        if Self.isTestMode {
+            return .failure(PiplyError(code: .runtimeError, message: "Login item changes are disabled in test mode."))
+        }
         guard isAppBundle else {
             return .failure(PiplyError(
                 code: .runtimeError,
@@ -81,10 +93,12 @@ final class LoginItemService {
     }
 
     func openSystemLoginSettings() {
+        guard !Self.isTestMode else { return }
         SMAppService.openSystemSettingsLoginItems()
     }
 
     static func installedCLISymlinkState() -> CLISymlinkState {
+        if isTestMode { return .isolatedInTestMode }
         let embeddedCLI = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/piply").path
         return inspectCLISymlinkState(
             directories: ["/opt/homebrew/bin", "/usr/local/bin"],
@@ -107,15 +121,19 @@ final class LoginItemService {
     }
 
     static func installCLISymlink(
-        directories: [String] = ["/opt/homebrew/bin", "/usr/local/bin"],
+        directories: [String]? = nil,
         expectedDestination: String? = nil
     ) -> Result<String, PiplyError> {
+        if directories == nil && isTestMode {
+            return .failure(PiplyError(code: .runtimeError, message: "Global CLI symlink is disabled in test mode."))
+        }
+        let targetDirs = directories ?? ["/opt/homebrew/bin", "/usr/local/bin"]
         let embeddedCLI = expectedDestination
             ?? Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/piply").path
         guard FileManager.default.isExecutableFile(atPath: embeddedCLI) else {
             return .failure(PiplyError(code: .notFound, message: "Bundled piply CLI not found at '\(embeddedCLI)'."))
         }
-        let current = inspectCLISymlinkState(directories: directories, expectedDestination: embeddedCLI)
+        let current = inspectCLISymlinkState(directories: targetDirs, expectedDestination: embeddedCLI)
         switch current {
         case let .missing(dir):
             let linkPath = "\(dir)/piply"
@@ -127,7 +145,7 @@ final class LoginItemService {
             }
         case let .piplyOwned(path, _):
             return .success(path)
-        case .foreignSymlink, .conflictFile, .conflictDirectory, .inspectionFailed:
+        case .foreignSymlink, .conflictFile, .conflictDirectory, .inspectionFailed, .isolatedInTestMode:
             return .failure(PiplyError(
                 code: .runtimeError,
                 message: "\(current.summaryText). Remove or move it manually before linking Piply."
@@ -146,7 +164,8 @@ final class LoginItemService {
             guard let dest = try? FileManager.default.destinationOfSymbolicLink(atPath: path) else {
                 return .inspectionFailed(path: path, error: "Could not resolve symlink target.")
             }
-            if canonicalPath(dest) == canonicalPath(expectedDestination) {
+            let linkParent = URL(fileURLWithPath: path).deletingLastPathComponent()
+            if canonicalPath(dest, relativeTo: linkParent) == canonicalPath(expectedDestination, relativeTo: nil) {
                 return .piplyOwned(path: path, destination: dest)
             }
             return .foreignSymlink(path: path, destination: dest)
@@ -154,7 +173,16 @@ final class LoginItemService {
         return mode == S_IFDIR ? .conflictDirectory(path: path) : .conflictFile(path: path)
     }
 
-    private static func canonicalPath(_ path: String) -> String {
-        URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+    /// Resolves relative symlink targets relative to the link's parent directory, never process CWD (P3-03).
+    private static func canonicalPath(_ path: String, relativeTo base: URL?) -> String {
+        let url: URL
+        if path.hasPrefix("/") || base == nil {
+            url = URL(fileURLWithPath: path)
+        } else if let base {
+            url = URL(fileURLWithPath: path, relativeTo: base)
+        } else {
+            url = URL(fileURLWithPath: path)
+        }
+        return url.standardizedFileURL.resolvingSymlinksInPath().path
     }
 }

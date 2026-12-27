@@ -40,22 +40,9 @@ struct PiplyAppMain {
 
             let supervisor = InstanceSupervisor(paths: paths, ownerTag: "app")
             try supervisor.reconcileOnStartup()
-            let server = try ControlSocketServer(socketURL: paths.socketURL) { req in
-                let res = CLIRouter.execute(
-                    arguments: [req.command] + req.arguments,
-                    environment: environment,
-                    isOwnerServer: true
-                )
-                return ControlRPCResponse(
-                    requestId: req.requestId,
-                    exitCode: res.exitCode,
-                    stdout: res.stdout,
-                    stderr: res.stderr,
-                    status: .completed
-                )
-            }
+            let ownerCtx = CLIContext(paths: paths, ownerTag: "app", supervisor: supervisor)
+            let server = try makeHeadlessServer(paths: paths, ownerCtx: ownerCtx, environment: environment)
             try server.start()
-            defer { server.stop() }
 
             signal(SIGTERM, SIG_IGN)
             signal(SIGINT, SIG_IGN)
@@ -67,17 +54,66 @@ struct PiplyAppMain {
             intSrc.setEventHandler { stopSem.signal() }
             intSrc.resume()
 
+            supervisor.startAutoStartInstances()
             FileHandle.standardOutput.write(Data("READY\n".utf8))
             stopSem.wait()
             termSrc.cancel()
             intSrc.cancel()
 
-            let policy = (try? ConfigStore(paths: paths).load().quitPolicy) ?? .stop
-            supervisor.shutdownAll(policy: policy)
+            shutdownHeadlessOwner(paths: paths, ownerCtx: ownerCtx, server: server, supervisor: supervisor)
             return 0
         } catch {
             FileHandle.standardError.write(Data("\(error)\n".utf8))
             return 1
+        }
+    }
+
+    private static func makeHeadlessServer(
+        paths: ConfigPaths,
+        ownerCtx: CLIContext,
+        environment: [String: String]
+    ) throws -> ControlSocketServer {
+        try ControlSocketServer(socketURL: paths.socketURL) { req in
+            let res = CLIRouter.execute(
+                arguments: [req.command] + req.arguments,
+                environment: environment,
+                isOwnerServer: true,
+                ownerContext: ownerCtx
+            )
+            return ControlRPCResponse(
+                requestId: req.requestId,
+                exitCode: res.exitCode,
+                stdout: res.stdout,
+                stderr: res.stderr,
+                status: .completed
+            )
+        }
+    }
+
+    private static func shutdownHeadlessOwner(
+        paths: ConfigPaths,
+        ownerCtx: CLIContext,
+        server: ControlSocketServer,
+        supervisor: InstanceSupervisor
+    ) {
+        // Stop admission & drain in-flight RPCs BEFORE sweeping managed children (P1-08).
+        _ = server.beginShutdownAndDrain(timeoutSec: 4.0)
+        let policy = (try? ConfigStore(paths: paths).load().quitPolicy) ?? .stop
+        supervisor.shutdownAll(policy: policy) { inst, state in
+            guard let plugin = try? ownerCtx.registry.loadPlugin(id: inst.pluginId),
+                  let opId = plugin.manifest.runtime.gracefulShutdown?.preferOperation,
+                  let ident = state.identity else {
+                return false
+            }
+            let res = try? ownerCtx.capabilityEngine.invoke(
+                plugin: plugin,
+                instance: inst,
+                operationId: opId,
+                policy: .explicitMutation,
+                expectedIdentity: ident,
+                pinnedState: state
+            )
+            return res?.outcome == .applied
         }
     }
 }

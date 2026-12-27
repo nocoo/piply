@@ -4,7 +4,7 @@ import SwiftUI
 struct InstanceEditorSheet: View {
     let plugins: [LoadedPlugin]
     let existing: InstanceDefinition?
-    let onSave: (InstanceDefinition) -> Void
+    let onSave: (InstanceDefinition, Bool, @escaping @MainActor (Result<Void, PiplyError>) -> Void) -> Void
     let onCancel: () -> Void
 
     @State private var id: String
@@ -12,46 +12,76 @@ struct InstanceEditorSheet: View {
     @State private var pluginId: String
     @State private var configMode: String
     @State private var externalPath: String
+    @State private var variableValues: [String: String]
     @State private var socksEndpoint: String
     @State private var metricsEndpoint: String
     @State private var controlEndpoint: String
     @State private var bindPolicy: BindPolicy
+    @State private var autoStart: Bool
     @State private var executableOverride: String
     @State private var validationError: String?
+    @State private var saving = false
 
     init(
         plugins: [LoadedPlugin],
         existing: InstanceDefinition?,
-        onSave: @escaping (InstanceDefinition) -> Void,
+        onSave: @escaping (InstanceDefinition, Bool, @escaping @MainActor (Result<Void, PiplyError>) -> Void) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.plugins = plugins
         self.existing = existing
         self.onSave = onSave
         self.onCancel = onCancel
-        _id = State(initialValue: existing?.id ?? "")
-        _name = State(initialValue: existing?.name ?? "")
-        _pluginId = State(initialValue: existing?.pluginId ?? plugins.first?.manifest.id ?? "yamabiko")
-        _socksEndpoint = State(initialValue: existing?.socksEndpoint.displayString ?? "127.0.0.1:10801")
-        _metricsEndpoint = State(initialValue: existing?.metricsEndpoint?.displayString ?? "")
-        _controlEndpoint = State(initialValue: Self.controlString(existing?.controlEndpoint))
-        _bindPolicy = State(initialValue: existing?.bindPolicy ?? .loopbackOnly)
-        _executableOverride = State(initialValue: existing?.executableOverride ?? "")
+
+        let initialPluginId = existing?.pluginId ?? plugins.first?.manifest.id ?? ""
+        let initialPlugin = plugins.first { $0.manifest.id == initialPluginId }
+        let allowedModes = initialPlugin?.manifest.runtime.configModes ?? []
         let initialMode: String
         let initialPath: String
+        var initialVars: [String: String] = [:]
+
         switch existing?.configSource {
         case let .some(.externalConfig(ext)):
             initialMode = "externalConfig"
             initialPath = ext.path
-        case .some(.none):
-            initialMode = "none"
-            initialPath = ""
-        default:
+        case let .some(.template(tpl)):
             initialMode = "template"
             initialPath = ""
+            initialVars = tpl.variables
+        case let .some(.none(args)):
+            initialMode = "none"
+            initialPath = ""
+            initialVars = args
+        case nil:
+            initialMode = allowedModes.first ?? "externalConfig"
+            initialPath = ""
         }
+
+        _id = State(initialValue: existing?.id ?? "")
+        _name = State(initialValue: existing?.name ?? "")
+        _pluginId = State(initialValue: initialPluginId)
         _configMode = State(initialValue: initialMode)
         _externalPath = State(initialValue: initialPath)
+        _variableValues = State(initialValue: initialVars)
+        _socksEndpoint = State(initialValue: existing?.socksEndpoint.displayString ?? "127.0.0.1:10801")
+        _metricsEndpoint = State(initialValue: existing?.metricsEndpoint?.displayString ?? "")
+        _controlEndpoint = State(initialValue: Self.controlString(existing?.controlEndpoint))
+        _bindPolicy = State(initialValue: existing?.bindPolicy ?? .loopbackOnly)
+        _autoStart = State(initialValue: existing?.autoStart ?? false)
+        _executableOverride = State(initialValue: existing?.executableOverride ?? "")
+    }
+
+    private var selectedPlugin: LoadedPlugin? {
+        plugins.first { $0.manifest.id == pluginId }
+    }
+
+    private var allowedConfigModes: [String] {
+        selectedPlugin?.manifest.runtime.configModes ?? []
+    }
+
+    private var editableVariables: [TemplateVariable] {
+        let vars = selectedPlugin?.manifest.runtime.templateVariables ?? []
+        return vars.filter { !InstanceLaunchBuilder.reservedVariables.contains($0.name) }
     }
 
     var body: some View {
@@ -59,7 +89,16 @@ struct InstanceEditorSheet: View {
             Text(existing == nil ? "Add SOCKS5 Instance" : "Edit \(existing?.id ?? "")")
                 .font(PiplyTheme.title)
 
-            formFields
+            if plugins.isEmpty {
+                Text("No plugins were discovered. Check plugin resources before adding an instance.")
+                    .font(PiplyTheme.caption)
+                    .foregroundStyle(PiplyTheme.danger)
+            } else {
+                ScrollView {
+                    formFields
+                }
+                .frame(maxHeight: 460)
+            }
             if let validationError {
                 Text(validationError).font(PiplyTheme.caption).foregroundStyle(PiplyTheme.danger)
             }
@@ -67,12 +106,19 @@ struct InstanceEditorSheet: View {
                 Spacer()
                 Button("Cancel", action: onCancel)
                     .buttonStyle(PiplyButtonStyle(role: .secondary))
-                Button("Save", action: submit)
+                    .disabled(saving)
+                Button(saving ? "Saving…" : "Save", action: submit)
                     .buttonStyle(PiplyButtonStyle(role: .primary))
+                    .disabled(plugins.isEmpty || saving)
             }
         }
         .padding(20)
-        .frame(width: 460)
+        .frame(width: 480)
+        .onChange(of: pluginId) { _, _ in
+            if !allowedConfigModes.contains(configMode), let first = allowedConfigModes.first {
+                configMode = first
+            }
+        }
     }
 
     private var formFields: some View {
@@ -93,19 +139,45 @@ struct InstanceEditorSheet: View {
             labeledField("Config Source") {
                 PiplySelectMenu(
                     title: "Config Source",
-                    options: [
-                        ("externalConfig", "External Private File (0400/0600)"),
-                        ("template", "Rendered Plugin Template"),
-                        ("none", "CLI Arguments Only")
-                    ],
+                    options: allowedConfigModes.map { ($0, Self.modeLabel($0)) },
                     selection: $configMode
                 )
             }
-            if configMode == "externalConfig" {
-                labeledField("Config File Path") {
-                    TextField("/abs/path/to/config.toml", text: $externalPath).piplyField()
+            configSourceInputs
+            endpointInputs
+            Toggle("Auto-start when Piply launches", isOn: $autoStart)
+                .toggleStyle(PiplyToggleStyle(showsLabel: true))
+            labeledField("Executable Override (Optional)") {
+                TextField("/abs/path/to/binary", text: $executableOverride).piplyField()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var configSourceInputs: some View {
+        if configMode == "externalConfig" {
+            labeledField("Config File Path") {
+                TextField("/abs/path/to/config.toml", text: $externalPath).piplyField()
+            }
+        } else if !editableVariables.isEmpty {
+            ForEach(editableVariables, id: \.name) { variable in
+                let label = variable.required == true ? "\(variable.name) (Required)" : "\(variable.name) (Optional)"
+                labeledField(label) {
+                    TextField(
+                        variable.defaultValue ?? variable.type.rawValue,
+                        text: Binding(
+                            get: { variableValues[variable.name] ?? "" },
+                            set: { variableValues[variable.name] = $0 }
+                        )
+                    )
+                    .piplyField()
                 }
             }
+        }
+    }
+
+    private var endpointInputs: some View {
+        VStack(alignment: .leading, spacing: 10) {
             labeledField("SOCKS5 Endpoint") {
                 TextField("127.0.0.1:10801", text: $socksEndpoint).piplyField()
             }
@@ -125,9 +197,6 @@ struct InstanceEditorSheet: View {
                     selection: $bindPolicy
                 )
             }
-            labeledField("Executable Override (Optional)") {
-                TextField("/abs/path/to/binary", text: $executableOverride).piplyField()
-            }
         }
     }
 
@@ -139,37 +208,96 @@ struct InstanceEditorSheet: View {
     }
 
     private func submit() {
+        validationError = nil
         do {
-            let socks = try HostPort.parse(socksEndpoint)
-            let metrics = metricsEndpoint.trimmingCharacters(in: .whitespaces).isEmpty
-                ? nil : try HostPort.parse(metricsEndpoint)
-            let ctrl = controlEndpoint.trimmingCharacters(in: .whitespaces).isEmpty
-                ? nil : try LocalEndpoint.parse(controlEndpoint)
-            let source: ConfigSource
-            switch configMode {
-            case "externalConfig":
-                source = .externalConfig(ExternalConfigSource(path: externalPath))
-            case "none":
-                source = .none(arguments: [:])
-            default:
-                source = .template(TemplateConfigSource(variables: [:]))
+            let def = try buildValidatedDefinition()
+            saving = true
+            onSave(def, existing == nil) { result in
+                saving = false
+                if case let .failure(err) = result {
+                    validationError = "[\(err.code.rawValue)] \(err.message)"
+                }
             }
-            let exe = executableOverride.trimmingCharacters(in: .whitespaces)
-            let def = InstanceDefinition(
-                id: id.trimmingCharacters(in: .whitespaces),
-                name: name.trimmingCharacters(in: .whitespaces).isEmpty ? id : name,
-                pluginId: pluginId,
-                configSource: source,
-                socksEndpoint: socks,
-                metricsEndpoint: metrics,
-                controlEndpoint: ctrl,
-                bindPolicy: bindPolicy,
-                executableOverride: exe.isEmpty ? nil : exe
-            )
-            try def.validate()
-            onSave(def)
         } catch {
             validationError = "\(error)"
+        }
+    }
+
+    private func buildValidatedDefinition() throws -> InstanceDefinition {
+        guard let plugin = selectedPlugin else {
+            throw PiplyError(code: .invalidArgs, message: "Select a valid plugin before saving.")
+        }
+        guard plugin.manifest.runtime.configModes.contains(configMode) else {
+            throw PiplyError(
+                code: .invalidArgs,
+                message: "Plugin '\(plugin.manifest.id)' does not support mode '\(configMode)'."
+            )
+        }
+        let socks = try HostPort.parse(socksEndpoint)
+        let metrics = metricsEndpoint.trimmingCharacters(in: .whitespaces).isEmpty
+            ? nil : try HostPort.parse(metricsEndpoint)
+        let ctrl = controlEndpoint.trimmingCharacters(in: .whitespaces).isEmpty
+            ? nil : try LocalEndpoint.parse(controlEndpoint)
+        let source = try buildValidatedConfigSource()
+        let exe = executableOverride.trimmingCharacters(in: .whitespaces)
+        let cleanId = id.trimmingCharacters(in: .whitespaces)
+        let cleanName = name.trimmingCharacters(in: .whitespaces)
+        let def = InstanceDefinition(
+            id: cleanId,
+            name: cleanName.isEmpty ? cleanId : cleanName,
+            pluginId: plugin.manifest.id,
+            configSource: source,
+            socksEndpoint: socks,
+            metricsEndpoint: metrics,
+            controlEndpoint: ctrl,
+            bindPolicy: bindPolicy,
+            autoStart: autoStart,
+            desiredState: existing?.desiredState ?? .stopped,
+            executableOverride: exe.isEmpty ? nil : exe
+        )
+        try def.validate()
+        return def
+    }
+
+    private func buildValidatedConfigSource() throws -> ConfigSource {
+        switch configMode {
+        case "externalConfig":
+            let path = externalPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard path.hasPrefix("/") else {
+                throw PiplyError(code: .invalidArgs, message: "External config file path must be absolute.")
+            }
+            return .externalConfig(ExternalConfigSource(path: path))
+        case "none":
+            let cleaned = try validatedUserVariables()
+            return .none(arguments: cleaned)
+        default:
+            let cleaned = try validatedUserVariables()
+            return .template(TemplateConfigSource(variables: cleaned))
+        }
+    }
+
+    private func validatedUserVariables() throws -> [String: String] {
+        var result = variableValues
+        for variable in editableVariables {
+            let val = (result[variable.name] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if val.isEmpty {
+                if variable.required == true {
+                    throw PiplyError(code: .invalidArgs, message: "Required parameter '\(variable.name)' is missing.")
+                }
+                result.removeValue(forKey: variable.name)
+            } else {
+                result[variable.name] = val
+            }
+        }
+        return result
+    }
+
+    private static func modeLabel(_ mode: String) -> String {
+        switch mode {
+        case "externalConfig": return "External Private File (0400/0600)"
+        case "template": return "Rendered Plugin Template"
+        case "none": return "CLI Arguments Only"
+        default: return mode
         }
     }
 

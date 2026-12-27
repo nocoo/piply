@@ -1,0 +1,280 @@
+import Foundation
+import PiplyCore
+
+@MainActor
+extension PiplyViewModel {
+    func requestExitSwitch(
+        instanceId: String,
+        exitName: String,
+        onNeedsConfirmation: (@MainActor () -> Void)? = nil
+    ) {
+        let store = instanceStore
+        let reg = registry
+        let sup = supervisor
+        let engine = capabilityEngine
+        busyInstanceIds.insert(instanceId)
+        runOnWorkQueue { [weak self] in
+            do {
+                guard let inst = try store.get(id: instanceId) else {
+                    Task { @MainActor in self?.busyInstanceIds.remove(instanceId) }
+                    return
+                }
+                let plugin = try reg.loadPlugin(id: inst.pluginId)
+                let pinned = try? sup.readPidState(instanceId: instanceId)
+                let plan = try engine.planExitSwitch(
+                    plugin: plugin,
+                    instance: inst,
+                    exitName: exitName,
+                    pinnedState: pinned
+                )
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.busyInstanceIds.remove(instanceId)
+                    if plan.requiresExternalPersistenceConfirmation {
+                        self.pendingExitSwitchPlan = plan
+                        onNeedsConfirmation?()
+                    } else {
+                        self.executeConfirmedExitSwitch(plan: plan, confirmedExternalWrite: false)
+                    }
+                }
+            } catch {
+                Task { @MainActor in
+                    self?.busyInstanceIds.remove(instanceId)
+                    self?.errorNotice = "\(error)"
+                }
+            }
+        }
+    }
+
+    func executeConfirmedExitSwitch(plan: ExitSwitchPlan, confirmedExternalWrite: Bool) {
+        pendingExitSwitchPlan = nil
+        let store = instanceStore
+        let reg = registry
+        let sup = supervisor
+        let insp = inspector
+        let engine = capabilityEngine
+        busyInstanceIds.insert(plan.instanceId)
+        runOnWorkQueue { [weak self] in
+            let result: Result<CapabilityInvocationResult, Error>
+            do {
+                guard let inst = try store.get(id: plan.instanceId) else {
+                    throw PiplyError(code: .notFound, message: "Instance '\(plan.instanceId)' not found.")
+                }
+                let plugin = try reg.loadPlugin(id: inst.pluginId)
+                let pinned = try? sup.readPidState(instanceId: plan.instanceId)
+                let ident = Self.liveVerifiedIdentity(sup: sup, insp: insp, id: plan.instanceId)
+                let res = try engine.executeExitSwitch(
+                    plan: plan,
+                    plugin: plugin,
+                    instance: inst,
+                    confirmedExternalWrite: confirmedExternalWrite,
+                    expectedIdentity: ident,
+                    pinnedState: pinned
+                )
+                result = .success(res)
+            } catch {
+                result = .failure(error)
+            }
+            Task { @MainActor in
+                guard let self else { return }
+                self.busyInstanceIds.remove(plan.instanceId)
+                self.applySwitchOutcome(plan: plan, result: result)
+            }
+        }
+    }
+
+    func loadFlows(instanceId: String) {
+        guard let inst = snapshots.first(where: { $0.instance.id == instanceId })?.instance,
+              let plugin = plugins.first(where: { $0.manifest.id == inst.pluginId }) else { return }
+        let engine = capabilityEngine
+        let sup = supervisor
+        let epoch = visibilityEpoch
+        runOnWorkQueue { [weak self] in
+            let pinned = try? sup.readPidState(instanceId: instanceId)
+            do {
+                let res = try engine.invoke(
+                    plugin: plugin,
+                    instance: inst,
+                    operationId: "flows.list",
+                    policy: .passiveOnly,
+                    pinnedState: pinned
+                )
+                Task { @MainActor in
+                    guard let self, self.isUIVisible, self.visibilityEpoch == epoch else { return }
+                    if res.outcome == .unsupported {
+                        self.flowsByInstance[instanceId] = []
+                        self.flowsErrorByInstance[instanceId] = "Flow tracking is disabled on this endpoint."
+                    } else if res.outcome == .rejected {
+                        let code = res.statusCode ?? 0
+                        self.flowsErrorByInstance[instanceId] = "Endpoint rejected flow list (HTTP \(code))."
+                    } else {
+                        self.flowsErrorByInstance[instanceId] = nil
+                        self.flowsByInstance[instanceId] = res.projected["flows"]?.array(at: []) ?? []
+                    }
+                }
+            } catch {
+                Task { @MainActor in
+                    guard let self, self.isUIVisible, self.visibilityEpoch == epoch else { return }
+                    self.flowsErrorByInstance[instanceId] = "\(error)"
+                }
+            }
+        }
+    }
+
+    func requestFlowCut(instanceId: String, pattern: String) {
+        let store = instanceStore
+        let reg = registry
+        let sup = supervisor
+        let engine = capabilityEngine
+        runOnWorkQueue { [weak self] in
+            do {
+                guard let inst = try store.get(id: instanceId) else { return }
+                let plugin = try reg.loadPlugin(id: inst.pluginId)
+                let pinned = try? sup.readPidState(instanceId: instanceId)
+                let plan = try engine.planFlowCut(
+                    plugin: plugin,
+                    instance: inst,
+                    pattern: pattern,
+                    pinnedState: pinned
+                )
+                Task { @MainActor in
+                    self?.pendingFlowCutPlan = plan
+                }
+            } catch {
+                Task { @MainActor in
+                    self?.errorNotice = "\(error)"
+                }
+            }
+        }
+    }
+
+    func executeConfirmedFlowCut(plan: FlowCutPlan) {
+        pendingFlowCutPlan = nil
+        let store = instanceStore
+        let reg = registry
+        let sup = supervisor
+        let insp = inspector
+        let engine = capabilityEngine
+        busyInstanceIds.insert(plan.instanceId)
+        runOnWorkQueue { [weak self] in
+            let result: Result<CapabilityInvocationResult, Error>
+            do {
+                guard let inst = try store.get(id: plan.instanceId) else {
+                    throw PiplyError(code: .notFound, message: "Instance '\(plan.instanceId)' not found.")
+                }
+                let plugin = try reg.loadPlugin(id: inst.pluginId)
+                let pinned = try? sup.readPidState(instanceId: plan.instanceId)
+                let ident = Self.liveVerifiedIdentity(sup: sup, insp: insp, id: plan.instanceId)
+                let res = try engine.executeFlowCut(
+                    plan: plan,
+                    plugin: plugin,
+                    instance: inst,
+                    confirmedGroupCut: true,
+                    expectedIdentity: ident,
+                    pinnedState: pinned
+                )
+                result = .success(res)
+            } catch {
+                result = .failure(error)
+            }
+            Task { @MainActor in
+                guard let self else { return }
+                self.busyInstanceIds.remove(plan.instanceId)
+                switch result {
+                case let .success(res):
+                    if res.outcome == .applied {
+                        let closed = res.projected["closed"]?.int(at: []) ?? 0
+                        self.statusNotice = "Closed \(closed) flow(s) matching '\(plan.pattern)'"
+                        self.errorNotice = nil
+                    } else {
+                        let code = res.statusCode ?? 0
+                        self.errorNotice = "Flow cut failed: \(res.outcome.rawValue) (HTTP \(code))"
+                    }
+                    self.loadFlows(instanceId: plan.instanceId)
+                case let .failure(err):
+                    self.errorNotice = "\(err)"
+                }
+            }
+        }
+    }
+
+    func runPluginDoctor(pluginId: String) {
+        guard let plugin = plugins.first(where: { $0.manifest.id == pluginId }),
+              let inst = snapshots.first(where: { $0.instance.pluginId == pluginId })?.instance else {
+            errorNotice = "Configure at least one instance for '\(pluginId)' before running doctor."
+            return
+        }
+        let engine = capabilityEngine
+        let sup = supervisor
+        runOnWorkQueue { [weak self] in
+            let pinned = try? sup.readPidState(instanceId: inst.id)
+            let rep = engine.runPassiveDoctor(plugin: plugin, instance: inst, pinnedState: pinned, budgetSec: 9.0)
+            Task { @MainActor in
+                self?.pluginDoctorByPlugin[pluginId] = rep
+            }
+        }
+    }
+
+    func trustPlugin(pluginId: String) {
+        let reg = registry
+        runAsyncBatchAction(okMessage: "Trusted plugin \(pluginId)") { _, _, _, _ in
+            let plugin = try reg.loadPlugin(id: pluginId)
+            let exe = try reg.resolveExecutable(for: plugin)
+            try reg.trustUserPlugin(id: pluginId, resolvedExecutable: exe)
+        }
+    }
+
+    func saveConfig(_ updated: PiplyConfig) {
+        let store = configStore
+        runAsyncBatchAction(okMessage: "Saved settings") { _, _, _, _ in
+            try store.save(updated)
+        }
+    }
+
+    func toggleLoginItem(_ enabled: Bool) {
+        switch LoginItemService.shared.apply(enabled: enabled) {
+        case let .success(status):
+            loginStatus = status
+            var next = config
+            next.launchAtLogin = enabled
+            saveConfig(next)
+        case let .failure(err):
+            errorNotice = err.message
+        }
+    }
+
+    func installCLISymlink() {
+        switch LoginItemService.installCLISymlink() {
+        case let .success(path):
+            statusNotice = "Linked CLI at \(path)"
+            cliSymlinkState = LoginItemService.installedCLISymlinkState()
+        case let .failure(err):
+            errorNotice = err.message
+        }
+    }
+}
+
+private extension PiplyViewModel {
+    func applySwitchOutcome(plan: ExitSwitchPlan, result: Result<CapabilityInvocationResult, Error>) {
+        switch result {
+        case let .success(res):
+            if res.outcome == .pendingRestart {
+                statusNotice = "Queued switch \(plan.instanceId) -> \(plan.exitName) (restart required)"
+                errorNotice = nil
+            } else if res.outcome == .applied {
+                if res.drifts.contains(where: { $0.kind == .reconcileMismatch }) {
+                    errorNotice = "Switch applied, but reconciled active exit did not match '\(plan.exitName)'."
+                } else {
+                    statusNotice = "Switched \(plan.instanceId) -> \(plan.exitName)"
+                    errorNotice = nil
+                }
+            } else {
+                let code = res.statusCode ?? 0
+                errorNotice = "Switch \(plan.exitName) failed: \(res.outcome.rawValue) (HTTP \(code))"
+            }
+            refreshPassiveTelemetry()
+        case let .failure(err):
+            errorNotice = "\(err)"
+        }
+    }
+}

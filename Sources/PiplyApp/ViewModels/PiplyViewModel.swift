@@ -31,6 +31,26 @@ struct InstanceTelemetryState: Equatable {
     var exits: [String] { status?.projected["exits"].flatMap { $0.stringArray(at: []) } ?? [] }
 }
 
+struct StaticCollectDeps: Sendable {
+    let configStore: ConfigStore
+    let instanceStore: InstanceStore
+    let registry: PluginRegistry
+    let supervisor: InstanceSupervisor
+    let engine: CapabilityEngine
+    let inspector: any ProcessInspecting
+    let paths: ConfigPaths
+}
+
+struct StaticRefreshPayload: Sendable {
+    let config: PiplyConfig
+    let configError: String?
+    let plugins: [LoadedPlugin]
+    let pluginDiagnostics: [PluginDiscoveryDiagnostic]
+    let snapshots: [InstanceRuntimeSnapshot]
+    let capabilities: [String: [CapabilityAvailability]]
+    let envDiagnostics: EnvironmentDiagnosticsSnapshot
+}
+
 @Observable
 @MainActor
 final class PiplyViewModel {
@@ -42,16 +62,21 @@ final class PiplyViewModel {
     let capabilityEngine: CapabilityEngine
     let inspector: any ProcessInspecting
     let verifier: SOCKS5Verifier
+    let workQueue = DispatchQueue(label: "ai.hexly.piply.ui.work", qos: .userInitiated)
 
     var snapshots: [InstanceRuntimeSnapshot] = []
     var plugins: [LoadedPlugin] = []
+    var pluginDiagnostics: [PluginDiscoveryDiagnostic] = []
     var config = PiplyConfig()
+    var envDiagnostics: EnvironmentDiagnosticsSnapshot
     var telemetryByInstance: [String: InstanceTelemetryState] = [:]
     var capabilitiesByInstance: [String: [CapabilityAvailability]] = [:]
     var flowsByInstance: [String: [JSONValue]] = [:]
+    var flowsErrorByInstance: [String: String] = [:]
     var probeReports: [String: SOCKS5ProbeReport] = [:]
     var logsByInstance: [String: LogTailSnapshot] = [:]
     var pluginDoctorByPlugin: [String: PassiveDoctorReport] = [:]
+    var busyInstanceIds: Set<String> = []
     var loginStatus: LoginRegistrationStatus = .notRegistered
     var cliSymlinkState: CLISymlinkState = .missing(targetDir: "/opt/homebrew/bin")
     var selectedTab: WorkspaceTab = .instances
@@ -59,11 +84,18 @@ final class PiplyViewModel {
     var copiedInstanceId: String?
     var statusNotice: String?
     var errorNotice: String?
+    var pendingAddInstanceEditor = false
+    var pendingOpenLogsForInstanceId: String?
+    var pendingExitSwitchPlan: ExitSwitchPlan?
+    var pendingFlowCutPlan: FlowCutPlan?
     var onStatusSummaryChanged: ((Int, Bool, Bool) -> Void)?
 
-    private var panelVisible = false
-    private var windowVisible = false
-    private var refreshTask: Task<Void, Never>?
+    var panelVisible = false
+    var windowVisible = false
+    var visibilityEpoch = 0
+    var refreshTask: Task<Void, Never>?
+    var staticRefreshScheduled = false
+    var detailTasks: [String: Task<Void, Never>] = [:]
 
     init(paths: ConfigPaths, supervisor: InstanceSupervisor) {
         self.paths = paths
@@ -75,12 +107,14 @@ final class PiplyViewModel {
         self.inspector = insp
         self.capabilityEngine = CapabilityEngine(prover: DarwinPeerIdentityProver(inspector: insp))
         self.verifier = SOCKS5Verifier(ownershipChecker: insp)
-        refreshStaticState()
+        self.envDiagnostics = EnvironmentDiagnosticsSnapshot.inspect(paths: paths)
     }
 
     var runningCount: Int {
         snapshots.filter { $0.observedState == .running }.count
     }
+
+    var isUIVisible: Bool { panelVisible || windowVisible }
 
     func setPanelVisible(_ visible: Bool) {
         panelVisible = visible
@@ -92,331 +126,200 @@ final class PiplyViewModel {
         updateOnDemandPolling()
     }
 
-    func refreshStaticState() {
-        config = (try? configStore.load()) ?? PiplyConfig()
-        plugins = (try? registry.discoverAll()) ?? []
-        let defs = (try? instanceStore.list()) ?? []
-        snapshots = defs.map { supervisor.snapshot(instance: $0) }
-        if selectedInstanceId == nil {
-            selectedInstanceId = snapshots.first?.instance.id
+    func requestOpenAddEditor() {
+        selectedTab = .instances
+        pendingAddInstanceEditor = true
+    }
+
+    func requestOpenLogs(for instanceId: String) {
+        selectedTab = .instances
+        selectedInstanceId = instanceId
+        pendingOpenLogsForInstanceId = instanceId
+    }
+
+    func scheduleCoalescedStaticRefresh() {
+        guard !staticRefreshScheduled else { return }
+        staticRefreshScheduled = true
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(60))
+            guard let self else { return }
+            self.staticRefreshScheduled = false
+            self.refreshStaticState()
         }
-        loginStatus = LoginItemService.shared.currentStatus()
-        cliSymlinkState = LoginItemService.installedCLISymlinkState()
-        updateCapabilities()
-        notifyMenuBarSummary()
+    }
+
+    func refreshStaticState() {
+        let deps = StaticCollectDeps(
+            configStore: configStore,
+            instanceStore: instanceStore,
+            registry: registry,
+            supervisor: supervisor,
+            engine: capabilityEngine,
+            inspector: inspector,
+            paths: paths
+        )
+        runOnWorkQueue { [weak self] in
+            let payload = Self.collectStaticState(deps: deps)
+            Task { @MainActor in
+                self?.applyStaticPayload(payload)
+            }
+        }
     }
 
     func refreshPassiveTelemetry() {
         refreshStaticState()
-        let currentSnaps = snapshots
-        let currentPlugins = Dictionary(uniqueKeysWithValues: plugins.map { ($0.manifest.id, $0) })
-        let engine = capabilityEngine
-        Task.detached(priority: .utility) { [weak self] in
-            var nextTelemetry: [String: InstanceTelemetryState] = [:]
-            for snap in currentSnaps where snap.observedState == .running {
-                guard let plugin = currentPlugins[snap.instance.pluginId] else { continue }
-                var state = InstanceTelemetryState()
-                if plugin.manifest.operation(id: "telemetry.metrics")?.effectClass == .passiveRead {
-                    state.metrics = try? engine.invoke(
-                        plugin: plugin,
-                        instance: snap.instance,
-                        operationId: "telemetry.metrics",
-                        policy: .passiveOnly,
-                        includeSafeSchema: true
-                    )
+        guard isUIVisible else { return }
+        let epoch = visibilityEpoch
+        detailTasks["telemetry"]?.cancel()
+        detailTasks["telemetry"] = Task { [weak self] in
+            await self?.runTelemetryBatch(expectedEpoch: epoch)
+        }
+    }
+
+    func runOnWorkQueue(_ block: @escaping @Sendable () -> Void) {
+        workQueue.async(execute: block)
+    }
+
+    func updateOnDemandPolling() {
+        visibilityEpoch &+= 1
+        refreshTask?.cancel()
+        refreshTask = nil
+        if isUIVisible {
+            let epoch = visibilityEpoch
+            refreshStaticState()
+            refreshTask = Task { @MainActor [weak self] in
+                while !Task.isCancelled {
+                    guard let self, self.isUIVisible, self.visibilityEpoch == epoch else { break }
+                    await self.runTelemetryBatch(expectedEpoch: epoch)
+                    try? await Task.sleep(for: .seconds(4))
                 }
-                if plugin.manifest.operation(id: "telemetry.status")?.effectClass == .passiveRead {
-                    state.status = try? engine.invoke(
-                        plugin: plugin,
-                        instance: snap.instance,
-                        operationId: "telemetry.status",
-                        policy: .passiveOnly,
-                        includeSafeSchema: true
-                    )
-                }
-                nextTelemetry[snap.instance.id] = state
             }
-            let captured = nextTelemetry
-            await MainActor.run {
-                guard let self, self.panelVisible || self.windowVisible else { return }
-                self.telemetryByInstance = captured
-            }
-        }
-    }
-
-    func startInstance(_ id: String) {
-        runAction("Started \(id)") {
-            _ = try self.supervisor.start(instanceId: id)
-        }
-    }
-
-    func stopInstance(_ id: String) {
-        runAction("Stopped \(id)") {
-            guard let inst = try self.instanceStore.get(id: id) else { return }
-            let plugin = try? self.registry.loadPlugin(id: inst.pluginId)
-            let preferOp = plugin?.manifest.runtime.gracefulShutdown?.preferOperation
-            let timeout = plugin?.manifest.runtime.gracefulShutdown?.timeoutSec ?? 3
-            try self.supervisor.stop(instanceId: id, timeoutSec: timeout) { state in
-                guard let plugin, let opId = preferOp, let ident = state.identity else { return false }
-                let res = try? self.capabilityEngine.invoke(
-                    plugin: plugin,
-                    instance: inst,
-                    operationId: opId,
-                    policy: .explicitMutation,
-                    expectedIdentity: ident
-                )
-                return res?.outcome == .applied
-            }
-        }
-    }
-
-    func restartInstance(_ id: String) {
-        stopInstance(id)
-        startInstance(id)
-    }
-
-    func startAll() {
-        for snap in snapshots where snap.observedState != .running {
-            startInstance(snap.instance.id)
-        }
-    }
-
-    func stopAll() {
-        for snap in snapshots where snap.observedState == .running {
-            stopInstance(snap.instance.id)
-        }
-    }
-
-    func saveInstance(_ definition: InstanceDefinition) {
-        runAction("Saved \(definition.id)") {
-            try self.instanceStore.upsert(definition)
-        }
-        selectedInstanceId = definition.id
-    }
-
-    func deleteInstance(_ id: String) {
-        stopInstance(id)
-        runAction("Removed \(id)") {
-            _ = try self.instanceStore.remove(id: id)
-        }
-        if selectedInstanceId == id {
-            selectedInstanceId = snapshots.first?.instance.id
-        }
-    }
-
-    func copySocksEndpoint(_ inst: InstanceDefinition) {
-        let uri = "socks5://\(inst.socksEndpoint.displayString)"
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(uri, forType: .string)
-        copiedInstanceId = inst.id
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(900))
-            if copiedInstanceId == inst.id { copiedInstanceId = nil }
-        }
-    }
-
-    func probeInstance(_ id: String) {
-        guard let snap = snapshots.first(where: { $0.instance.id == id }) else { return }
-        let verifier = self.verifier
-        let opts = SOCKS5ProbeOptions(timeoutMs: config.probeTimeoutMs)
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let report = verifier.probe(endpoint: snap.instance.socksEndpoint, expectedPid: snap.pid, options: opts)
-            await MainActor.run {
-                self?.probeReports[id] = report
-            }
-        }
-    }
-
-    func probeAll() {
-        for snap in snapshots { probeInstance(snap.instance.id) }
-    }
-
-    func loadLogs(_ id: String) {
-        guard let snap = snapshots.first(where: { $0.instance.id == id }),
-              let plugin = plugins.first(where: { $0.manifest.id == snap.instance.pluginId }) else {
-            return
-        }
-        let redactor = LogRedactor(
-            patterns: plugin.manifest.runtime.logRedactPatterns ?? [],
-            signals: plugin.manifest.health.logSignals ?? []
-        )
-        let logURL = paths.logFileURL(for: id)
-        let maxLines = config.logBufferLines
-        let maxBytes = config.logBufferMaxBytes
-        if let tail = try? LogSinkManager.readTail(
-            logURL: logURL,
-            maxLines: maxLines,
-            maxBytes: maxBytes,
-            redactor: redactor
-        ) {
-            logsByInstance[id] = tail
-        }
-    }
-
-    func switchExit(instanceId: String, exitName: String) {
-        runAction("Switched \(instanceId) -> \(exitName)") {
-            guard let inst = try self.instanceStore.get(id: instanceId) else { return }
-            let plugin = try self.registry.loadPlugin(id: inst.pluginId)
-            let ident = self.verifiedIdentity(instanceId: instanceId)
-            _ = try self.capabilityEngine.invoke(
-                plugin: plugin,
-                instance: inst,
-                operationId: "exits.select",
-                inputs: ["exitName": exitName],
-                policy: .explicitMutation,
-                expectedIdentity: ident
-            )
-        }
-        refreshPassiveTelemetry()
-    }
-
-    func loadFlows(instanceId: String) {
-        guard let inst = snapshots.first(where: { $0.instance.id == instanceId })?.instance,
-              let plugin = plugins.first(where: { $0.manifest.id == inst.pluginId }) else { return }
-        let engine = capabilityEngine
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let res = try? engine.invoke(
-                plugin: plugin,
-                instance: inst,
-                operationId: "flows.list",
-                policy: .passiveOnly
-            )
-            let items = res?.projected["flows"].flatMap { $0.array(at: []) } ?? []
-            await MainActor.run {
-                self?.flowsByInstance[instanceId] = items
-            }
-        }
-    }
-
-    func cutFlowsByName(instanceId: String, pattern: String) {
-        runAction("Cut flows matching '\(pattern)'") {
-            guard let inst = try self.instanceStore.get(id: instanceId) else { return }
-            let plugin = try self.registry.loadPlugin(id: inst.pluginId)
-            let ident = self.verifiedIdentity(instanceId: instanceId)
-            _ = try self.capabilityEngine.invoke(
-                plugin: plugin,
-                instance: inst,
-                operationId: "flows.cutByName",
-                inputs: ["name": pattern],
-                policy: .explicitMutation,
-                expectedIdentity: ident
-            )
-        }
-        loadFlows(instanceId: instanceId)
-    }
-
-    func runPluginDoctor(pluginId: String) {
-        guard let plugin = plugins.first(where: { $0.manifest.id == pluginId }),
-              let inst = snapshots.first(where: { $0.instance.pluginId == pluginId })?.instance else {
-            errorNotice = "Configure at least one instance for '\(pluginId)' before running doctor."
-            return
-        }
-        let engine = capabilityEngine
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let rep = engine.runPassiveDoctor(plugin: plugin, instance: inst, budgetSec: 9.0)
-            await MainActor.run {
-                self?.pluginDoctorByPlugin[pluginId] = rep
-            }
-        }
-    }
-
-    func trustPlugin(pluginId: String) {
-        runAction("Trusted plugin \(pluginId)") {
-            let plugin = try self.registry.loadPlugin(id: pluginId)
-            let exe = try self.registry.resolveExecutable(for: plugin)
-            try self.registry.trustUserPlugin(id: pluginId, resolvedExecutable: exe)
-        }
-    }
-
-    func saveConfig(_ updated: PiplyConfig) {
-        runAction("Saved settings") {
-            try self.configStore.save(updated)
-        }
-    }
-
-    func toggleLoginItem(_ enabled: Bool) {
-        switch LoginItemService.shared.apply(enabled: enabled) {
-        case let .success(status):
-            loginStatus = status
-            var next = config
-            next.launchAtLogin = enabled
-            saveConfig(next)
-        case let .failure(err):
-            errorNotice = err.message
-        }
-    }
-
-    func installCLISymlink() {
-        switch LoginItemService.installCLISymlink() {
-        case let .success(path):
-            statusNotice = "Linked CLI at \(path)"
-            cliSymlinkState = LoginItemService.installedCLISymlinkState()
-        case let .failure(err):
-            errorNotice = err.message
+        } else {
+            for task in detailTasks.values { task.cancel() }
+            detailTasks.removeAll()
+            telemetryByInstance.removeAll()
+            flowsByInstance.removeAll()
+            flowsErrorByInstance.removeAll()
+            logsByInstance.removeAll()
         }
     }
 }
 
 private extension PiplyViewModel {
-    func updateOnDemandPolling() {
-        refreshTask?.cancel()
-        refreshTask = nil
-        if panelVisible || windowVisible {
-            refreshPassiveTelemetry()
-            refreshTask = Task { @MainActor [weak self] in
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: .seconds(4))
-                    guard !Task.isCancelled, let self, self.panelVisible || self.windowVisible else { break }
-                    self.refreshPassiveTelemetry()
+    func applyStaticPayload(_ payload: StaticRefreshPayload) {
+        config = payload.config
+        if let cfgErr = payload.configError { errorNotice = cfgErr }
+        plugins = payload.plugins
+        pluginDiagnostics = payload.pluginDiagnostics
+        snapshots = payload.snapshots
+        capabilitiesByInstance = payload.capabilities
+        envDiagnostics = payload.envDiagnostics
+        if selectedInstanceId == nil || !snapshots.contains(where: { $0.instance.id == selectedInstanceId }) {
+            selectedInstanceId = snapshots.first?.instance.id
+        }
+        loginStatus = LoginItemService.shared.currentStatus()
+        cliSymlinkState = LoginItemService.installedCLISymlinkState()
+        notifyMenuBarSummary()
+    }
+
+    func runTelemetryBatch(expectedEpoch: Int) async {
+        let currentSnaps = snapshots
+        let currentPlugins = Dictionary(uniqueKeysWithValues: plugins.map { ($0.manifest.id, $0) })
+        let engine = capabilityEngine
+        let sup = supervisor
+        let captured = await withCheckedContinuation { continuation in
+            workQueue.async {
+                var nextTelemetry: [String: InstanceTelemetryState] = [:]
+                for snap in currentSnaps where snap.observedState == .running {
+                    guard let plugin = currentPlugins[snap.instance.pluginId] else { continue }
+                    let pinned = try? sup.readPidState(instanceId: snap.instance.id)
+                    var state = InstanceTelemetryState()
+                    if plugin.manifest.operation(id: "telemetry.metrics")?.effectClass == .passiveRead {
+                        state.metrics = try? engine.invoke(
+                            plugin: plugin,
+                            instance: snap.instance,
+                            operationId: "telemetry.metrics",
+                            policy: .passiveOnly,
+                            pinnedState: pinned,
+                            includeSafeSchema: true
+                        )
+                    }
+                    if plugin.manifest.operation(id: "telemetry.status")?.effectClass == .passiveRead {
+                        state.status = try? engine.invoke(
+                            plugin: plugin,
+                            instance: snap.instance,
+                            operationId: "telemetry.status",
+                            policy: .passiveOnly,
+                            pinnedState: pinned,
+                            includeSafeSchema: true
+                        )
+                    }
+                    nextTelemetry[snap.instance.id] = state
                 }
+                continuation.resume(returning: nextTelemetry)
             }
-        } else {
-            // Release transient heavy collections immediately when no UI surface is open.
-            flowsByInstance.removeAll()
-            logsByInstance.removeAll()
         }
-    }
-
-    func updateCapabilities() {
-        var map: [String: [CapabilityAvailability]] = [:]
-        for snap in snapshots {
-            guard let plugin = plugins.first(where: { $0.manifest.id == snap.instance.pluginId }) else { continue }
-            let hasId = verifiedIdentity(instanceId: snap.instance.id) != nil
-            map[snap.instance.id] = capabilityEngine.availableCapabilities(
-                plugin: plugin,
-                instance: snap.instance,
-                hasVerifiedIdentity: hasId
-            )
-        }
-        capabilitiesByInstance = map
-    }
-
-    func verifiedIdentity(instanceId: String) -> ProcessIdentity? {
-        guard let rec = try? supervisor.readPidState(instanceId: instanceId),
-              let ident = rec.identity,
-              let live = inspector.liveIdentity(pid: ident.pid),
-              live.matchesStableIdentity(ident) else {
-            return nil
-        }
-        return ident
-    }
-
-    func runAction(_ okMessage: String, work: () throws -> Void) {
-        errorNotice = nil
-        do {
-            try work()
-            statusNotice = okMessage
-            refreshStaticState()
-        } catch let err as PiplyError {
-            errorNotice = "[\(err.code.rawValue)] \(err.message)"
-        } catch {
-            errorNotice = error.localizedDescription
-        }
+        guard !Task.isCancelled, isUIVisible, visibilityEpoch == expectedEpoch else { return }
+        telemetryByInstance = captured
     }
 
     func notifyMenuBarSummary() {
         let hasConflict = snapshots.contains { $0.observedState == .portConflict || $0.observedState == .ambiguous }
         let hasWarning = snapshots.contains { $0.logSignal?.severity == .warning }
         onStatusSummaryChanged?(runningCount, hasConflict, hasWarning)
+    }
+
+    nonisolated static func collectStaticState(deps: StaticCollectDeps) -> StaticRefreshPayload {
+        var configError: String?
+        let cfg: PiplyConfig
+        do {
+            cfg = try deps.configStore.load()
+        } catch {
+            cfg = PiplyConfig()
+            configError = "\(error)"
+        }
+        let discovery = try? deps.registry.discoverWithDiagnostics()
+        let discoveredPlugins = discovery?.plugins ?? []
+        let discoveredDiagnostics = discovery?.diagnostics ?? []
+        let pluginsById = Dictionary(uniqueKeysWithValues: discoveredPlugins.map { ($0.manifest.id, $0) })
+        let defs = (try? deps.instanceStore.list()) ?? []
+        let snaps = defs.map { deps.supervisor.snapshot(instance: $0, plugin: pluginsById[$0.pluginId]) }
+        var capMap: [String: [CapabilityAvailability]] = [:]
+        for snap in snaps {
+            guard let plugin = pluginsById[snap.instance.pluginId] else { continue }
+            let verified = Self.verifiedIdentity(
+                supervisor: deps.supervisor,
+                inspector: deps.inspector,
+                id: snap.instance.id
+            )
+            capMap[snap.instance.id] = deps.engine.availableCapabilities(
+                plugin: plugin,
+                instance: snap.instance,
+                hasVerifiedIdentity: verified != nil
+            )
+        }
+        return StaticRefreshPayload(
+            config: cfg,
+            configError: configError,
+            plugins: discoveredPlugins,
+            pluginDiagnostics: discoveredDiagnostics,
+            snapshots: snaps,
+            capabilities: capMap,
+            envDiagnostics: EnvironmentDiagnosticsSnapshot.inspect(paths: deps.paths)
+        )
+    }
+
+    nonisolated static func verifiedIdentity(
+        supervisor: InstanceSupervisor,
+        inspector: any ProcessInspecting,
+        id: String
+    ) -> ProcessIdentity? {
+        guard let rec = try? supervisor.readPidState(instanceId: id),
+              let ident = rec.identity,
+              let live = inspector.liveIdentity(pid: ident.pid),
+              live.matchesStableIdentity(ident) else {
+            return nil
+        }
+        return ident
     }
 }

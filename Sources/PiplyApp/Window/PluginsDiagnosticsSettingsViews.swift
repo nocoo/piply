@@ -21,6 +21,15 @@ struct PluginsPageView: View {
                 ForEach(viewModel.plugins, id: \.manifest.id) { plugin in
                     pluginCard(plugin)
                 }
+                if !viewModel.pluginDiagnostics.isEmpty {
+                    PreferenceGroup(title: "Skipped Invalid User Plugins") {
+                        ForEach(viewModel.pluginDiagnostics, id: \.pluginDirectory) { diag in
+                            PreferenceRow(title: diag.pluginDirectory, subtitle: diag.error) {
+                                Text("invalid").font(PiplyTheme.mono).foregroundStyle(PiplyTheme.danger)
+                            }
+                        }
+                    }
+                }
             }
             .padding(20)
         }
@@ -68,12 +77,23 @@ struct DiagnosticsPageView: View {
                         .buttonStyle(PiplyButtonStyle(role: .primary, compact: true))
                 }
                 PreferenceGroup(title: "Environment") {
-                    PreferenceRow(title: "Config Root", subtitle: viewModel.paths.rootURL.path) {
-                        Text("0700").font(PiplyTheme.mono).foregroundStyle(PiplyTheme.muted)
+                    PreferenceRow(title: "Config Root", subtitle: viewModel.envDiagnostics.configRoot) {
+                        Text(viewModel.envDiagnostics.rootDirectoryMode)
+                            .font(PiplyTheme.mono)
+                            .foregroundStyle(
+                                viewModel.envDiagnostics.rootDirectoryPrivate ? PiplyTheme.success : PiplyTheme.danger
+                            )
                     }
                     Divider().opacity(0.4)
-                    PreferenceRow(title: "Control Socket", subtitle: viewModel.paths.socketURL.path) {
-                        Text("AF_UNIX").font(PiplyTheme.mono).foregroundStyle(PiplyTheme.muted)
+                    PreferenceRow(title: "Control Socket", subtitle: viewModel.envDiagnostics.socketPath) {
+                        let statusText = viewModel.envDiagnostics.onlineOwnerReachable
+                            ? "online"
+                            : (viewModel.envDiagnostics.socketExists ? "socket present" : "offline")
+                        Text(statusText)
+                            .font(PiplyTheme.mono)
+                            .foregroundStyle(
+                                viewModel.envDiagnostics.onlineOwnerReachable ? PiplyTheme.success : PiplyTheme.muted
+                            )
                     }
                 }
                 PreferenceGroup(title: "SOCKS5 Probe Results") {
