@@ -66,6 +66,7 @@ public struct DiagnosticInstanceSnapshot: Sendable, Codable, Equatable {
     public let bindPolicy: BindPolicy
     public let autoStart: Bool
     public let desiredState: DesiredState
+    public let executableOverride: String?
     public let observedState: ObservedState
     public let recordState: PidRecordState?
     public let pid: Int32?
@@ -84,6 +85,7 @@ public struct DiagnosticInstanceSnapshot: Sendable, Codable, Equatable {
         self.bindPolicy = snap.instance.bindPolicy
         self.autoStart = snap.instance.autoStart
         self.desiredState = snap.instance.desiredState
+        self.executableOverride = snap.instance.executableOverride
         self.observedState = snap.observedState
         self.recordState = snap.recordState
         self.pid = snap.pid

@@ -65,13 +65,20 @@ if [[ -n "$PIPLY_BIN" || -n "$INSTANCE_ID" ]]; then
     INSPECT_JSON="$(PIPLY_TEST_MODE=1 "$PIPLY_BIN" --config-dir "$CONFIG_DIR" inspect "$INSTANCE_ID" --json)"
     printf '%s\n' "$INSPECT_JSON" | jq -e --arg bin "$CANON_BIN" '
         .ok == true
-        and .data.snapshot.instance.pluginId == "yamabiko"
+        and .data.snapshot.pluginId == "yamabiko"
         and .data.snapshot.observedState == "running"
-        and .data.snapshot.instance.executableOverride == $bin
+        and .data.snapshot.executableOverride == $bin
+        and (.data.snapshot.pid | type == "number" and . > 0)
     ' >/dev/null || {
         echo "ERROR: Canary instance '$INSTANCE_ID' is not running the exact candidate binary '$CANON_BIN'." >&2
         exit 1
     }
+    CANARY_PID="$(printf '%s\n' "$INSPECT_JSON" | jq -r '.data.snapshot.pid')"
+    LIVE_COMM="$(ps -p "$CANARY_PID" -o comm= 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
+    if [[ -n "$LIVE_COMM" && "$LIVE_COMM" != "$CANON_BIN" ]]; then
+        echo "ERROR: Canary PID $CANARY_PID executable '$LIVE_COMM' does not match candidate '$CANON_BIN'." >&2
+        exit 1
+    fi
     DOCTOR_JSON="$(PIPLY_TEST_MODE=1 "$PIPLY_BIN" --config-dir "$CONFIG_DIR" plugin doctor yamabiko --instance "$INSTANCE_ID" --json)"
     printf '%s\n' "$DOCTOR_JSON"
     printf '%s\n' "$DOCTOR_JSON" | jq -e '
