@@ -231,7 +231,7 @@ extension CapabilityEngine {
               pinned.launchId != nil,
               pinned.pinnedConfigMode != nil,
               pinned.pinnedEndpointsResolved == true,
-              let exePath = pinned.executablePath else {
+              pinned.executablePath != nil else {
             throw PiplyError(
                 code: .requestConflict,
                 message: "Running launch metadata is incomplete; restart '\(instanceId)' before control mutations."
@@ -241,7 +241,7 @@ extension CapabilityEngine {
             guard let store = acceptanceStore,
                   store.isVerifiedForMutations(
                       plugin: plugin,
-                      executablePath: exePath,
+                      executablePath: pinned.expectedExecutablePath,
                       pinnedExecutableSHA256: pinned.executableSHA256,
                       verifyLiveDiskHash: true
                   ) else {
@@ -265,14 +265,14 @@ extension CapabilityEngine {
               pinned.launchId != nil,
               pinned.pinnedConfigMode != nil,
               pinned.pinnedEndpointsResolved == true,
-              let exe = pinned.executablePath else {
+              pinned.executablePath != nil else {
             return (false, "Incomplete or inactive launch metadata; restart required for control mutations.")
         }
         if plugin.manifest.requiresMutationAcceptance == true {
             guard let store = acceptanceStore,
                   store.isVerifiedForMutations(
                       plugin: plugin,
-                      executablePath: exe,
+                      executablePath: pinned.expectedExecutablePath,
                       pinnedExecutableSHA256: pinned.executableSHA256,
                       verifyLiveDiskHash: pinned.executableSHA256 == nil
                   ) else {

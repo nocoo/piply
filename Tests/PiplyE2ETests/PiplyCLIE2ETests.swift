@@ -158,7 +158,7 @@ private extension PiplyCLIE2ETests {
     func writeAcceptanceReceipt(configDir: URL, instanceId: String, pluginId: String) throws {
         let pidURL = configDir.appendingPathComponent("runtime/\(instanceId).pid.json")
         let pidRaw = try JSONSerialization.jsonObject(with: Data(contentsOf: pidURL)) as? [String: Any]
-        let exePath = try XCTUnwrap(pidRaw?["executablePath"] as? String)
+        let exePath = try XCTUnwrap(pidRaw?["expectedExecutablePath"] as? String)
         let manifestSHA = try XCTUnwrap(pidRaw?["manifestSHA256"] as? String)
         let resolvedExe = URL(fileURLWithPath: exePath).standardizedFileURL.resolvingSymlinksInPath()
         let exeSHA = SHA256.hash(data: try Data(contentsOf: resolvedExe))
