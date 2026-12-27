@@ -180,7 +180,12 @@ final class CapabilityEdgeTests: XCTestCase {
             controlEndpoint: .loopbackTCP(HostPort(host: "127.0.0.1", port: 1))
         )
         let myIdent = try XCTUnwrap(DarwinProcessInspector().liveIdentity(pid: getpid()))
-        assertMutationGuards(engine: engine, plugin: plugin, instance: withCtrl, identity: myIdent)
+        let acceptedEngine = try makeAcceptedCapabilityEngine(
+            paths: paths,
+            plugin: plugin,
+            executablePath: myIdent.executablePath
+        )
+        assertMutationGuards(engine: acceptedEngine, plugin: plugin, instance: withCtrl, identity: myIdent)
 
         let unavail = engine.runPassiveDoctor(plugin: plugin, instance: noCtrl, budgetSec: 5.0)
         XCTAssertTrue(unavail.results.allSatisfy { $0.status == .unavailable })

@@ -80,7 +80,7 @@ final class CapabilityRound2Tests: XCTestCase {
             controlEndpoint: .loopbackTCP(HostPort(host: "127.0.0.1", port: server.port))
         )
         let pinnedNoCtrl = makePinnedState(plugin: yamabiko, launchId: "launch-a", controlPort: nil)
-        let engine = CapabilityEngine(prover: AlwaysPassProver())
+        let engine = try acceptedEngine(paths: paths, plugin: yamabiko, state: pinnedNoCtrl)
         XCTAssertThrowsError(try engine.invoke(
             plugin: yamabiko,
             instance: editedInst,
@@ -142,10 +142,10 @@ final class CapabilityRound2Tests: XCTestCase {
             metricsEndpoint: HostPort(host: "127.0.0.1", port: server.port),
             controlEndpoint: .loopbackTCP(HostPort(host: "127.0.0.1", port: server.port))
         )
-        let engine = CapabilityEngine(prover: AlwaysPassProver())
         let pinnedPre = makePinnedState(
             instanceId: "pre1", plugin: yamabiko, launchId: "pre-launch-1", controlPort: server.port
         )
+        let engine = try acceptedEngine(paths: paths, plugin: yamabiko, state: pinnedPre)
         let statusRes = try engine.invoke(
             plugin: yamabiko, instance: inst, operationId: "telemetry.status", policy: .passiveOnly
         )
@@ -381,6 +381,19 @@ private extension CapabilityRound2Tests {
         return try JSONDecoder().decode(PluginOperationSpec.self, from: Data(json.utf8))
     }
 
+    func acceptedEngine(
+        paths: ConfigPaths,
+        plugin: LoadedPlugin,
+        state: RuntimePidState
+    ) throws -> CapabilityEngine {
+        try makeAcceptedCapabilityEngine(
+            paths: paths,
+            plugin: plugin,
+            executablePath: state.executablePath ?? "/usr/bin/true",
+            prover: AlwaysPassProver()
+        )
+    }
+
     func makePinnedState(
         instanceId: String = "pin1",
         plugin: LoadedPlugin,
@@ -397,8 +410,8 @@ private extension CapabilityRound2Tests {
             pgid: getpgid(0),
             sid: getsid(0),
             uid: getuid(),
-            executablePath: "/bin/true",
-            expectedExecutablePath: "/bin/true",
+            executablePath: "/usr/bin/true",
+            expectedExecutablePath: "/usr/bin/true",
             startTimeEpochUs: 1,
             logPath: "/tmp/a.log",
             logStartOffset: 0,

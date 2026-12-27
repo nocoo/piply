@@ -127,7 +127,7 @@ final class CapabilityAndLeaseRound3Tests: XCTestCase {
         )
     }
 
-    private struct ReceiptFixture {
+    fileprivate struct ReceiptFixture {
         let store: UpgradeAcceptanceStore
         let engine: CapabilityEngine
         let yamabiko: LoadedPlugin
@@ -181,7 +181,153 @@ final class CapabilityAndLeaseRound3Tests: XCTestCase {
         XCTAssertEqual(fixture.postHits.get(), 0)
     }
 
-    private func makeFixtureServer(postHits: LockedBox<Int>) throws -> RoutingTCPHTTPServer {
+    func testCommitBarrierBlocksMidModifyRevocationWaitsInFlightAndCoversTrust() throws {
+        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
+        try paths.ensureDirectories()
+        let lease = OwnerWriteLease()
+        let cfgStore = ConfigStore(paths: paths, writeLease: lease)
+
+        // Revoking lease inside modify before save must abort commit and leave disk unchanged (R4-P1-03).
+        XCTAssertThrowsError(try cfgStore.modify { cfg in
+            cfg.quitPolicy = .detach
+            lease.revoke()
+        }) { XCTAssertEqual(($0 as? PiplyError)?.code, .requestConflict) }
+        XCTAssertEqual(try ConfigStore(paths: paths).load().quitPolicy, .stop)
+
+        // PluginRegistry.trustUserPlugin respects owner write lease.
+        let reg = PluginRegistry(paths: paths, writeLease: lease)
+        XCTAssertThrowsError(try reg.trustUserPlugin(id: "yamabiko", resolvedExecutable: "/usr/bin/true")) {
+            XCTAssertEqual(($0 as? PiplyError)?.code, .requestConflict)
+        }
+
+        // revokeAndDrain waits for an active in-flight commit section before returning.
+        let barrier = OwnerWriteLease()
+        let entered = DispatchSemaphore(value: 0)
+        let allowFinish = DispatchSemaphore(value: 0)
+        let drainedBox = LockedBox(false)
+        DispatchQueue.global().async {
+            try? barrier.withWriteAuthority {
+                entered.signal()
+                allowFinish.wait()
+            }
+        }
+        entered.wait()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.08) { allowFinish.signal() }
+        drainedBox.modify { $0 = barrier.revokeAndDrain(timeoutSec: 2.0) }
+        XCTAssertTrue(drainedBox.get())
+    }
+
+    func testNilReloadFailsClosedDefaultEngineEnforcesAcceptanceAndNullFlowsRejected() throws {
+        let (srv, fixture) = try makeAcceptedFixture()
+        defer { srv.close() }
+        let plan = try fixture.engine.planExitSwitch(
+            plugin: fixture.yamabiko, instance: fixture.inst, exitName: "us2", pinnedState: fixture.complete
+        )
+        // First reload returning nil fails closed with requestConflict and zero POSTs (R4-P1-04).
+        let nilFirstCtx = MutationExecutionContext(
+            expectedIdentity: fixture.complete.identity, pinnedState: fixture.complete
+        ) { nil }
+        XCTAssertThrowsError(try fixture.engine.executeExitSwitch(
+            plan: plan,
+            plugin: fixture.yamabiko,
+            instance: fixture.inst,
+            confirmedExternalWrite: true,
+            context: nilFirstCtx
+        )) { XCTAssertEqual(($0 as? PiplyError)?.code, .requestConflict) }
+
+        // Second reload (pre-write) returning nil also fails closed before sending bytes.
+        let calls = LockedBox(0)
+        let nilSecondCtx = MutationExecutionContext(
+            expectedIdentity: fixture.complete.identity, pinnedState: fixture.complete
+        ) {
+            var count = 0
+            calls.modify { $0 += 1; count = $0 }
+            return count == 1 ? fixture.complete : nil
+        }
+        XCTAssertThrowsError(try fixture.engine.executeExitSwitch(
+            plan: plan,
+            plugin: fixture.yamabiko,
+            instance: fixture.inst,
+            confirmedExternalWrite: true,
+            context: nilSecondCtx
+        )) { XCTAssertEqual(($0 as? PiplyError)?.code, .requestConflict) }
+        XCTAssertEqual(fixture.postHits.get(), 0)
+
+        // Default engine with nil acceptanceStore must fail closed on yamabiko mutations & availability (R4-P1-05).
+        let defaultEngine = CapabilityEngine(prover: PassProver())
+        let avail = defaultEngine.availableCapabilities(
+            plugin: fixture.yamabiko, instance: fixture.inst, hasVerifiedIdentity: true, pinnedState: fixture.complete
+        )
+        XCTAssertEqual(avail.first { $0.operationId == "exits.select" }?.supported, false)
+        XCTAssertThrowsError(try defaultEngine.planExitSwitch(
+            plugin: fixture.yamabiko, instance: fixture.inst, exitName: "us2", pinnedState: fixture.complete
+        )) { XCTAssertEqual(($0 as? PiplyError)?.code, .capabilityUnsupported) }
+    }
+
+    func testCLIFlowsRejectsNullRequiredFlowsArray() throws {
+        let nullSrv = try RoutingTCPHTTPServer { _ in
+            FakeHTTPResponse(statusCode: 200, contentType: "application/json", body: Data(#"{"flows":null}"#.utf8))
+        }
+        defer { nullSrv.close() }
+        let env = ["PIPLY_TEST_MODE": "1", "PIPLY_CONFIG_DIR": root.path]
+        let addRes = CLIRouter.execute(
+            arguments: [
+                "add", "--id", "nf1", "--plugin", "yamabiko", "--config-mode", "template",
+                "--socks", "127.0.0.1:47891", "--control", "127.0.0.1:\(nullSrv.port)", "--executable", "/usr/bin/true"
+            ],
+            environment: env
+        )
+        XCTAssertEqual(addRes.exitCode, 0)
+        let flowsRes = CLIRouter.execute(arguments: ["flows", "nf1", "--json"], environment: env)
+        XCTAssertNotEqual(flowsRes.exitCode, 0)
+        XCTAssertTrue(flowsRes.stdout.contains("\"ok\":false"))
+    }
+}
+
+private extension CapabilityAndLeaseRound3Tests {
+    func makeAcceptedFixture() throws -> (RoutingTCPHTTPServer, ReceiptFixture) {
+        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
+        try paths.ensureDirectories()
+        let yamabiko = try PluginRegistry(paths: paths).loadPlugin(id: "yamabiko")
+        let postHits = LockedBox(0)
+        let srv = try makeFixtureServer(postHits: postHits)
+        let candidateBin = root.appendingPathComponent("cand-r4")
+        try AtomicFileWriter.writePrivate(Data("binary-r4".utf8), to: candidateBin)
+        let inst = InstanceDefinition(
+            id: "r4c1",
+            name: "R4C1",
+            pluginId: "yamabiko",
+            configSource: .externalConfig(ExternalConfigSource(path: "/tmp/dummy.toml")),
+            socksEndpoint: HostPort(host: "127.0.0.1", port: 47919),
+            controlEndpoint: .loopbackTCP(HostPort(host: "127.0.0.1", port: srv.port))
+        )
+        let complete = makeState(
+            inst: inst, plugin: yamabiko, exe: candidateBin.path, launchId: "l-r4", mode: "externalConfig"
+        )
+        let store = UpgradeAcceptanceStore(paths: paths)
+        let sha = try XCTUnwrap(UpgradeAcceptanceStore.fileSHA256Hex(atPath: candidateBin.path))
+        try store.saveReceipt(UpgradeAcceptanceReceipt(
+            pluginId: "yamabiko",
+            candidatePath: candidateBin.path,
+            candidateSHA256: sha,
+            manifestSHA256: yamabiko.manifestSHA256,
+            wireVersion: "8",
+            versionHeader: "yamabiko v7 wire=8"
+        ))
+        let engine = CapabilityEngine(prover: PassProver(), acceptanceStore: store)
+        let fixture = ReceiptFixture(
+            store: store,
+            engine: engine,
+            yamabiko: yamabiko,
+            inst: inst,
+            complete: complete,
+            candidateBin: candidateBin,
+            postHits: postHits
+        )
+        return (srv, fixture)
+    }
+
+    func makeFixtureServer(postHits: LockedBox<Int>) throws -> RoutingTCPHTTPServer {
         try RoutingTCPHTTPServer { req in
             if req.hasPrefix("GET /status ") {
                 let body = #"{"active":"us1","exits":["us1","us2"]}"#
@@ -199,7 +345,7 @@ final class CapabilityAndLeaseRound3Tests: XCTestCase {
         }
     }
 
-    private func makeState(
+    func makeState(
         inst: InstanceDefinition,
         plugin: LoadedPlugin,
         exe: String,

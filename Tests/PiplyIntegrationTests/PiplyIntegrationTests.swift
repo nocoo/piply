@@ -106,8 +106,9 @@ final class PiplyIntegrationTests: XCTestCase {
             controlEndpoint: .loopbackTCP(HostPort(host: "127.0.0.1", port: portB))
         )
 
+        let acceptStore = try seedAcceptanceStore(paths: paths, plugin: plugin, exePath: identA.executablePath)
         let pinnedA = makeRunningPidState(instance: inst, plugin: plugin, identity: identA)
-        XCTAssertThrowsError(try CapabilityEngine().invoke(
+        XCTAssertThrowsError(try CapabilityEngine(acceptanceStore: acceptStore).invoke(
             plugin: plugin,
             instance: inst,
             operationId: "exits.select",
@@ -438,6 +439,24 @@ private extension PiplyIntegrationTests {
         threading.Thread(target=run_socks, daemon=True).start()
         http.server.HTTPServer(("127.0.0.1", \(httpPort)), H).serve_forever()
         """
+    }
+
+    func seedAcceptanceStore(
+        paths: ConfigPaths,
+        plugin: LoadedPlugin,
+        exePath: String
+    ) throws -> UpgradeAcceptanceStore {
+        let store = UpgradeAcceptanceStore(paths: paths)
+        try store.saveReceipt(UpgradeAcceptanceReceipt(
+            pluginId: plugin.manifest.id,
+            candidatePath: exePath,
+            candidateSHA256: try XCTUnwrap(UpgradeAcceptanceStore.fileSHA256Hex(atPath: exePath)),
+            manifestSHA256: plugin.manifestSHA256,
+            wireVersion: "8",
+            versionHeader: "yamabiko test wire=8",
+            l2WritesVerified: true
+        ))
+        return store
     }
 
     func makeRunningPidState(

@@ -45,16 +45,17 @@ Use this skill whenever adding a new `yamabiko` server configuration, registerin
    - Require `darwin-arm64` archive and verify exact `SHA256SUMS` match (`shasum -a 256 -c`).
    - Verify `lipo -archs <candidate>` equals `arm64`.
    - Inspect `"<candidate>" -version` and confirm wire protocol compatibility.
-3. **Run isolated canary intake** against a disposable temporary config directory (`PIPLY_TEST_MODE=1`):
+3. **Run isolated canary intake** against a disposable temporary config directory (`PIPLY_TEST_MODE=1`), writing the verified receipt directly to the deployment root (`--acceptance-out`):
    ```sh
    bash scripts/upgrade-intake-yamabiko.sh \
      --binary <candidate-yamabiko-path> \
      --expected-wire <wire-version> \
      --piply <piply-bin> \
      --config-dir /tmp/piply-canary-<tag> \
-     --instance <canary-id>
+     --instance <canary-id> \
+     --acceptance-out "$HOME/.config/piply/accepted-upgrades.json"
    ```
-   - Intake runs **passiveRead** checks only (`telemetry.metrics`, `telemetry.status`), verifies exact wire version and unchanged canary launch identity, compares against `scripts/contracts/yamabiko-v1.json`, and writes `accepted-upgrades.json` bound to candidate + manifest SHA-256 before enabling verified L2 writes.
-4. **Gate decision**:
-   - **Pass**: atomically swap the versioned symlink / binary path, restart one canary instance first, verify `piply probe` and `piply plugin doctor yamabiko`, then roll remaining instances.
+   - Intake runs **passiveRead** checks only (`telemetry.metrics`, `telemetry.status`), verifies exact wire version and unchanged canary launch identity/digests (`manifestSHA256` and `executableSHA256`), compares against `scripts/contracts/yamabiko-v1.json`, and writes `accepted-upgrades.json` bound to candidate + manifest SHA-256 before enabling verified L2 writes.
+4. **Gate decision & promotion**:
+   - **Pass**: atomically swap the versioned symlink / binary path, restart one target instance first in the deployment root, verify `piply probe <id>`, `piply plugin doctor yamabiko --instance <id>`, and confirm `piply inspect <id> --json` reports `exits.select` supported before rolling remaining instances.
    - **Drift or failure**: immediately roll back to the preserved previous binary and compatible config. Hand the sanitized drift paths (never raw configs or secrets) to `.agents/skills/piply-plugin-author/SKILL.md` to update `manifest.json` and golden fixtures before re-attempting the upgrade.

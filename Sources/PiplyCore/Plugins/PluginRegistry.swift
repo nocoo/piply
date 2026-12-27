@@ -18,15 +18,18 @@ public struct PluginRegistry: Sendable {
     public let paths: ConfigPaths
     private let allowUserDiscoveryInTest: Bool
     private let env: [String: String]
+    private let writeLease: OwnerWriteLease?
 
     public init(
         paths: ConfigPaths,
         allowUserDiscoveryInTest: Bool = false,
-        env: [String: String] = ProcessInfo.processInfo.environment
+        env: [String: String] = ProcessInfo.processInfo.environment,
+        writeLease: OwnerWriteLease? = nil
     ) {
         self.paths = paths
         self.allowUserDiscoveryInTest = allowUserDiscoveryInTest
         self.env = env
+        self.writeLease = writeLease
     }
 
     public func discoverWithDiagnostics() throws -> PluginDiscoveryResult {
@@ -104,7 +107,7 @@ public struct PluginRegistry: Sendable {
             resolvedExecutable: resolvedExecutable,
             trustedAtEpochSec: Date().timeIntervalSince1970
         )
-        try TrustStore(paths: paths).saveEntry(entry)
+        try TrustStore(paths: paths, writeLease: writeLease).saveEntry(entry)
     }
 
     public func requireTrustedForExecution(plugin: LoadedPlugin, executablePath: String) throws {

@@ -282,8 +282,7 @@ private extension CLICapabilityCommands {
                 jsonOutput: parsed.jsonOutput
             )
         }
-        if res.operationId == "flows.list",
-           res.drifts.contains(where: { $0.kind == .typeMismatch || $0.kind == .missingRequired }) {
+        if res.operationId == "flows.list", isMalformedFlowsList(res) {
             return formatCapabilityError(
                 command: command,
                 code: .runtimeError,
@@ -320,6 +319,13 @@ private extension CLICapabilityCommands {
             return CLIExecutionResult(exitCode: code.exitCode, stdout: CLIFormatter.encodeJSON(env) + "\n")
         }
         return CLIExecutionResult(exitCode: code.exitCode, stdout: "", stderr: "[\(code.rawValue)] \(message)\n")
+    }
+
+    static func isMalformedFlowsList(_ res: CapabilityInvocationResult) -> Bool {
+        let malformedDrift = res.drifts.contains {
+            $0.kind == .typeMismatch || $0.kind == .missingRequired || $0.kind == .nullValue
+        }
+        return malformedDrift || res.projected["flows"]?.array(at: []) == nil
     }
 
     static func trustPlugin(ctx: CLIContext, parsed: ParsedCLIArgs) throws -> CLIExecutionResult {

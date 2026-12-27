@@ -110,7 +110,8 @@ extension PiplyViewModel {
                 Task { @MainActor in
                     guard let self, self.isUIVisible, self.visibilityEpoch == epoch else { return }
                     let badDrift = res.drifts.contains {
-                        $0.kind == .invalidPayload || $0.kind == .typeMismatch || $0.kind == .missingRequired
+                        $0.kind == .invalidPayload || $0.kind == .typeMismatch
+                            || $0.kind == .missingRequired || $0.kind == .nullValue
                     }
                     if res.outcome == .unsupported {
                         self.flowsByInstance[instanceId] = []

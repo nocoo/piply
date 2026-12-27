@@ -23,7 +23,7 @@ public struct CLIContext: Sendable {
         self.configStore = ConfigStore(paths: paths, writeLease: writeLease)
         self.instanceStore = InstanceStore(paths: paths, writeLease: writeLease)
         self.trustStore = TrustStore(paths: paths, writeLease: writeLease)
-        let reg = PluginRegistry(paths: paths)
+        let reg = PluginRegistry(paths: paths, writeLease: writeLease)
         self.registry = reg
         self.inspector = inspector
         self.onStreamLine = onStreamLine
@@ -36,7 +36,8 @@ public struct CLIContext: Sendable {
         )
         self.capabilityEngine = CapabilityEngine(
             prover: DarwinPeerIdentityProver(inspector: inspector),
-            acceptanceStore: UpgradeAcceptanceStore(paths: paths)
+            acceptanceStore: UpgradeAcceptanceStore(paths: paths),
+            writeLease: writeLease
         )
     }
 }
@@ -80,6 +81,8 @@ public struct DiagnosticInstanceSnapshot: Sendable, Codable, Equatable {
     public let pid: Int32?
     public let generation: Int?
     public let launchId: String?
+    public let manifestSHA256: String?
+    public let executableSHA256: String?
     public let owner: String?
     public let logSignal: LogSignalRule?
 
@@ -100,6 +103,8 @@ public struct DiagnosticInstanceSnapshot: Sendable, Codable, Equatable {
         self.pid = snap.pid
         self.generation = snap.generation
         self.launchId = snap.launchId
+        self.manifestSHA256 = snap.manifestSHA256
+        self.executableSHA256 = snap.executableSHA256
         self.owner = snap.owner
         self.logSignal = snap.logSignal
     }

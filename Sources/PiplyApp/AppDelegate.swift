@@ -191,14 +191,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let ipcDrained = srv?.beginShutdownAndDrain(timeoutSec: 4.0) ?? true
             let autoDrained = group.wait(timeout: .now() + 4.0) == .success
             let uiDrained = vm?.drainPendingWork(timeoutSec: 4.0) ?? true
-            // Revoke owner write lease BEFORE sweep and owner.lock release so timed-out workers cannot write (R3-P1-05).
-            lease.revoke()
+            // Revoke & drain owner commit barrier BEFORE sweep and owner.lock release (R4-P1-03).
+            let leaseDrained = lease.revokeAndDrain(timeoutSec: 4.0)
             sup?.beginShutdown()
             let residuals = sup?.shutdownAll(policy: policy) { inst, state in
                 Self.verifiedGracefulQuit(ctx: ctx, instance: inst, state: state)
             } ?? []
-            if !ipcDrained || !autoDrained || !uiDrained {
-                NSLog("Piply shutdown drain incomplete: ipc=%d auto=%d ui=%d", ipcDrained, autoDrained, uiDrained)
+            if !ipcDrained || !autoDrained || !uiDrained || !leaseDrained {
+                let msg = "ipc=\(ipcDrained) auto=\(autoDrained) ui=\(uiDrained) lease=\(leaseDrained)"
+                NSLog("Piply shutdown drain incomplete: %@", msg)
             }
             for item in residuals {
                 NSLog("Piply shutdown residual: %@", item)

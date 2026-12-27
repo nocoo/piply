@@ -202,7 +202,7 @@ final class LocalHTTPAndCapabilityTests: XCTestCase {
         defer { controlServer.close() }
         let inst = makeYamabikoInstance(id: "y2", socksPort: 46002, metricsPort: nil, controlPort: controlServer.port)
         let pinned = makeRunningPidState(instance: inst, plugin: plugin, identity: myIdent)
-        let engine = CapabilityEngine()
+        let engine = try makeAcceptedEngine(plugin: plugin, exePath: myIdent.executablePath)
         let sw = try engine.invoke(
             plugin: plugin,
             instance: inst,
@@ -286,6 +286,11 @@ final class LocalHTTPAndCapabilityTests: XCTestCase {
 }
 
 private extension LocalHTTPAndCapabilityTests {
+    func makeAcceptedEngine(plugin: LoadedPlugin, exePath: String) throws -> CapabilityEngine {
+        let paths = try ConfigPaths.resolve(explicitRoot: root.path, env: ["PIPLY_TEST_MODE": "1"])
+        return try makeAcceptedCapabilityEngine(paths: paths, plugin: plugin, executablePath: exePath)
+    }
+
     func makeRunningPidState(
         instance: InstanceDefinition,
         plugin: LoadedPlugin,

@@ -61,8 +61,9 @@ public struct ConfigStore: Sendable {
     public func save(_ config: PiplyConfig) throws {
         try config.validate()
         try FileLock.withLock(at: paths.registryLockURL) {
-            try writeLease?.requireActive()
-            try saveLocked(config)
+            try OwnerWriteLease.run(writeLease) {
+                try saveLocked(config)
+            }
         }
     }
 
@@ -73,7 +74,9 @@ public struct ConfigStore: Sendable {
             var config = try load()
             try transform(&config)
             try config.validate()
-            try saveLocked(config)
+            try OwnerWriteLease.run(writeLease) {
+                try saveLocked(config)
+            }
             return config
         }
     }
@@ -402,11 +405,12 @@ public struct InstanceStore: Sendable {
     }
 
     private func writeFile(_ file: InstanceRegistryFile) throws {
-        try writeLease?.requireActive()
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        let data = try encoder.encode(file)
-        try AtomicFileWriter.writePrivate(data, to: paths.instancesFileURL)
+        try OwnerWriteLease.run(writeLease) {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(file)
+            try AtomicFileWriter.writePrivate(data, to: paths.instancesFileURL)
+        }
     }
 }
 
@@ -445,13 +449,14 @@ public struct TrustStore: Sendable {
 
     public func saveEntry(_ entry: PluginTrustEntry) throws {
         try FileLock.withLock(at: paths.registryLockURL) {
-            try writeLease?.requireActive()
-            var file = try load()
-            file.entries[entry.pluginId] = entry
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(file)
-            try AtomicFileWriter.writePrivate(data, to: paths.trustFileURL)
+            try OwnerWriteLease.run(writeLease) {
+                var file = try load()
+                file.entries[entry.pluginId] = entry
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                let data = try encoder.encode(file)
+                try AtomicFileWriter.writePrivate(data, to: paths.trustFileURL)
+            }
         }
     }
 }

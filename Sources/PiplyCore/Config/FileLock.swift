@@ -214,23 +214,40 @@ public final class FileLock: @unchecked Sendable {
     }
 }
 
-/// Revocable write authority token checked inside every store & supervisor write transaction during shutdown (R3-P1-05).
+/// Owner-scoped commit barrier synchronizing shutdown revocation with in-flight irreversible writes (R4-P1-03).
 public final class OwnerWriteLease: @unchecked Sendable {
-    private let lock = NSLock()
+    private let condition = NSCondition()
     private var revoked = false
+    private var activeWriters = 0
 
     public init() {}
 
     public var isRevoked: Bool {
-        lock.lock()
-        defer { lock.unlock() }
+        condition.lock()
+        defer { condition.unlock() }
         return revoked
     }
 
     public func revoke() {
-        lock.lock()
+        condition.lock()
         revoked = true
-        lock.unlock()
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    @discardableResult
+    public func revokeAndDrain(timeoutSec: Double = 4.0) -> Bool {
+        let deadline = Date().addingTimeInterval(max(0.05, timeoutSec))
+        condition.lock()
+        revoked = true
+        while activeWriters > 0 {
+            if !condition.wait(until: deadline) {
+                break
+            }
+        }
+        let drained = activeWriters == 0
+        condition.unlock()
+        return drained
     }
 
     public func requireActive() throws {
@@ -240,5 +257,32 @@ public final class OwnerWriteLease: @unchecked Sendable {
                 message: "Owner write authority was revoked during shutdown."
             )
         }
+    }
+
+    public func withWriteAuthority<T>(_ body: () throws -> T) throws -> T {
+        condition.lock()
+        guard !revoked else {
+            condition.unlock()
+            throw PiplyError(
+                code: .requestConflict,
+                message: "Owner write authority was revoked during shutdown."
+            )
+        }
+        activeWriters += 1
+        condition.unlock()
+        defer {
+            condition.lock()
+            activeWriters -= 1
+            if activeWriters == 0 {
+                condition.broadcast()
+            }
+            condition.unlock()
+        }
+        return try body()
+    }
+
+    public static func run<T>(_ lease: OwnerWriteLease?, _ body: () throws -> T) throws -> T {
+        guard let lease else { return try body() }
+        return try lease.withWriteAuthority(body)
     }
 }

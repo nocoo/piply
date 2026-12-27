@@ -121,31 +121,34 @@ public extension CapabilityEngine {
             throw PiplyError(code: .invalidArgs, message: msg)
         }
         let runWrite: () throws -> CapabilityInvocationResult = {
-            let livePinned = try context.reloadPinnedState?() ?? context.pinnedState
-            try self.verifyPinnedLaunchBinding(
-                instanceId: plan.instanceId,
-                plannedGeneration: plan.pinnedGeneration,
-                plannedLaunchId: plan.pinnedLaunchId,
-                plannedConfigMode: plan.pinnedConfigMode,
-                currentPinned: livePinned
-            )
-            return try self.invoke(
-                plugin: plugin,
-                instance: instance,
-                operationId: "exits.select",
-                inputs: ["exitName": plan.exitName],
-                policy: .explicitMutation,
-                expectedIdentity: context.expectedIdentity,
-                pinnedState: livePinned
-            ) {
-                let checkPinned = try context.reloadPinnedState?() ?? livePinned
+            try OwnerWriteLease.run(self.writeLease) {
+                let livePinned = try self.resolveFreshPinnedState(context: context)
                 try self.verifyPinnedLaunchBinding(
                     instanceId: plan.instanceId,
                     plannedGeneration: plan.pinnedGeneration,
                     plannedLaunchId: plan.pinnedLaunchId,
                     plannedConfigMode: plan.pinnedConfigMode,
-                    currentPinned: checkPinned
+                    currentPinned: livePinned
                 )
+                return try self.invoke(
+                    plugin: plugin,
+                    instance: instance,
+                    operationId: "exits.select",
+                    inputs: ["exitName": plan.exitName],
+                    policy: .explicitMutation,
+                    expectedIdentity: context.expectedIdentity,
+                    pinnedState: livePinned
+                ) {
+                    try self.writeLease?.requireActive()
+                    let checkPinned = try self.resolveFreshPinnedState(context: context)
+                    try self.verifyPinnedLaunchBinding(
+                        instanceId: plan.instanceId,
+                        plannedGeneration: plan.pinnedGeneration,
+                        plannedLaunchId: plan.pinnedLaunchId,
+                        plannedConfigMode: plan.pinnedConfigMode,
+                        currentPinned: checkPinned
+                    )
+                }
             }
         }
         let raw = try context.instanceLockURL.map { try FileLock.withLock(at: $0, body: runWrite) } ?? runWrite()
@@ -225,31 +228,34 @@ public extension CapabilityEngine {
             )
         }
         let runWrite: () throws -> CapabilityInvocationResult = {
-            let livePinned = try context.reloadPinnedState?() ?? context.pinnedState
-            try self.verifyPinnedLaunchBinding(
-                instanceId: plan.instanceId,
-                plannedGeneration: plan.pinnedGeneration,
-                plannedLaunchId: plan.pinnedLaunchId,
-                plannedConfigMode: nil,
-                currentPinned: livePinned
-            )
-            return try self.invoke(
-                plugin: plugin,
-                instance: instance,
-                operationId: "flows.cutByName",
-                inputs: ["name": plan.pattern],
-                policy: .explicitMutation,
-                expectedIdentity: context.expectedIdentity,
-                pinnedState: livePinned
-            ) {
-                let checkPinned = try context.reloadPinnedState?() ?? livePinned
+            try OwnerWriteLease.run(self.writeLease) {
+                let livePinned = try self.resolveFreshPinnedState(context: context)
                 try self.verifyPinnedLaunchBinding(
                     instanceId: plan.instanceId,
                     plannedGeneration: plan.pinnedGeneration,
                     plannedLaunchId: plan.pinnedLaunchId,
                     plannedConfigMode: nil,
-                    currentPinned: checkPinned
+                    currentPinned: livePinned
                 )
+                return try self.invoke(
+                    plugin: plugin,
+                    instance: instance,
+                    operationId: "flows.cutByName",
+                    inputs: ["name": plan.pattern],
+                    policy: .explicitMutation,
+                    expectedIdentity: context.expectedIdentity,
+                    pinnedState: livePinned
+                ) {
+                    try self.writeLease?.requireActive()
+                    let checkPinned = try self.resolveFreshPinnedState(context: context)
+                    try self.verifyPinnedLaunchBinding(
+                        instanceId: plan.instanceId,
+                        plannedGeneration: plan.pinnedGeneration,
+                        plannedLaunchId: plan.pinnedLaunchId,
+                        plannedConfigMode: nil,
+                        currentPinned: checkPinned
+                    )
+                }
             }
         }
         let raw = try context.instanceLockURL.map { try FileLock.withLock(at: $0, body: runWrite) } ?? runWrite()
@@ -262,6 +268,20 @@ private extension CapabilityEngine {
         let state: RuntimePidState
         let launchId: String
         let configMode: String
+    }
+
+    /// Requires a non-nil fresh launch record whenever a live reload provider is supplied (R4-P1-04).
+    func resolveFreshPinnedState(context: MutationExecutionContext) throws -> RuntimePidState? {
+        guard let reload = context.reloadPinnedState else {
+            return context.pinnedState
+        }
+        guard let fresh = try reload() else {
+            throw PiplyError(
+                code: .requestConflict,
+                message: "Active running launch disappeared before control write."
+            )
+        }
+        return fresh
     }
 
     func requireCompleteRunningLaunch(

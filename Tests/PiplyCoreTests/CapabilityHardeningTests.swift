@@ -115,7 +115,11 @@ final class CapabilityHardeningTests: XCTestCase {
             socksEndpoint: HostPort(host: "127.0.0.1", port: 46202),
             controlEndpoint: .loopbackTCP(HostPort(host: "127.0.0.1", port: srv.port))
         )
-        let engine = CapabilityEngine()
+        let engine = try makeAcceptedCapabilityEngine(
+            paths: paths,
+            plugin: yamabiko,
+            executablePath: myIdent.executablePath
+        )
         let pinned = makeRunningState(instance: extInst, plugin: yamabiko, identity: myIdent)
         let mutCtx = MutationExecutionContext(expectedIdentity: myIdent, pinnedState: pinned)
         XCTAssertThrowsError(

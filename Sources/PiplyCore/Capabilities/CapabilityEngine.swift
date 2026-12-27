@@ -4,15 +4,18 @@ public struct CapabilityEngine: Sendable {
     let transport: LocalHTTPTransport
     let prover: any PeerIdentityProving
     let acceptanceStore: UpgradeAcceptanceStore?
+    let writeLease: OwnerWriteLease?
 
     public init(
         transport: LocalHTTPTransport = LocalHTTPTransport(),
         prover: any PeerIdentityProving = DarwinPeerIdentityProver(),
-        acceptanceStore: UpgradeAcceptanceStore? = nil
+        acceptanceStore: UpgradeAcceptanceStore? = nil,
+        writeLease: OwnerWriteLease? = nil
     ) {
         self.transport = transport
         self.prover = prover
         self.acceptanceStore = acceptanceStore
+        self.writeLease = writeLease
     }
 
     public func availableCapabilities(
@@ -22,13 +25,17 @@ public struct CapabilityEngine: Sendable {
         pinnedState: RuntimePidState? = nil
     ) -> [CapabilityAvailability] {
         guard let ops = plugin.manifest.operations else { return [] }
+        let mutationGate = computeMutationAvailabilityGate(
+            plugin: plugin,
+            hasVerifiedIdentity: hasVerifiedIdentity,
+            pinnedState: pinnedState
+        )
         return ops.map { op in
             let (supported, reason) = evaluateSupport(
-                plugin: plugin,
                 op: op,
                 instance: instance,
-                hasVerifiedIdentity: hasVerifiedIdentity,
-                pinnedState: pinnedState
+                pinnedState: pinnedState,
+                mutationGate: mutationGate
             )
             return CapabilityAvailability(
                 operationId: op.id,
@@ -230,42 +237,63 @@ extension CapabilityEngine {
                 message: "Running launch metadata is incomplete; restart '\(instanceId)' before control mutations."
             )
         }
-        if plugin.manifest.requiresMutationAcceptance == true, let store = acceptanceStore {
-            guard store.isVerifiedForMutations(plugin: plugin, executablePath: exePath) else {
+        if plugin.manifest.requiresMutationAcceptance == true {
+            guard let store = acceptanceStore,
+                  store.isVerifiedForMutations(
+                      plugin: plugin,
+                      executablePath: exePath,
+                      pinnedExecutableSHA256: pinned.executableSHA256,
+                      verifyLiveDiskHash: true
+                  ) else {
                 let msg = "Candidate binary/manifest for '\(plugin.manifest.id)' lacks verified acceptance receipt."
                 throw PiplyError(code: .capabilityUnsupported, message: msg)
             }
         }
     }
 
-    func evaluateSupport(
+    /// Evaluates mutation readiness & acceptance ONCE per instance refresh (no per-op binary re-hashing).
+    func computeMutationAvailabilityGate(
         plugin: LoadedPlugin,
-        op: PluginOperationSpec,
-        instance: InstanceDefinition,
         hasVerifiedIdentity: Bool,
         pinnedState: RuntimePidState?
+    ) -> (Bool, String?) {
+        if !hasVerifiedIdentity {
+            return (false, "Verified running instance identity is required for control mutations.")
+        }
+        guard let pinned = pinnedState,
+              pinned.state == .running,
+              pinned.launchId != nil,
+              pinned.pinnedConfigMode != nil,
+              pinned.pinnedEndpointsResolved == true,
+              let exe = pinned.executablePath else {
+            return (false, "Incomplete or inactive launch metadata; restart required for control mutations.")
+        }
+        if plugin.manifest.requiresMutationAcceptance == true {
+            guard let store = acceptanceStore,
+                  store.isVerifiedForMutations(
+                      plugin: plugin,
+                      executablePath: exe,
+                      pinnedExecutableSHA256: pinned.executableSHA256,
+                      verifyLiveDiskHash: pinned.executableSHA256 == nil
+                  ) else {
+                return (false, "Candidate binary/manifest not verified by upgrade acceptance receipt.")
+            }
+        }
+        return (true, nil)
+    }
+
+    func evaluateSupport(
+        op: PluginOperationSpec,
+        instance: InstanceDefinition,
+        pinnedState: RuntimePidState?,
+        mutationGate: (Bool, String?)
     ) -> (Bool, String?) {
         if !op.supported { return (false, op.unsupportedReason) }
         if resolveEndpoint(ref: op.endpointRef, instance: instance, pinnedState: pinnedState) == nil {
             return (false, "Required endpoint is not configured.")
         }
         if op.effectClass == .mutation {
-            if !hasVerifiedIdentity {
-                return (false, "Verified running instance identity is required for control mutations.")
-            }
-            if let pinned = pinnedState {
-                let complete = pinned.state == .running && pinned.launchId != nil
-                    && pinned.pinnedConfigMode != nil && pinned.pinnedEndpointsResolved == true
-                if !complete {
-                    return (false, "Incomplete launch metadata; restart required for control mutations.")
-                }
-                if plugin.manifest.requiresMutationAcceptance == true,
-                   let store = acceptanceStore,
-                   let exe = pinned.executablePath,
-                   !store.isVerifiedForMutations(plugin: plugin, executablePath: exe) {
-                    return (false, "Candidate binary/manifest not verified by upgrade acceptance receipt.")
-                }
-            }
+            return mutationGate
         }
         return (true, nil)
     }

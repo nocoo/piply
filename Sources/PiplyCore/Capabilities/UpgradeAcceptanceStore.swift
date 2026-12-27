@@ -97,19 +97,42 @@ public struct UpgradeAcceptanceStore: Sendable {
         try AtomicFileWriter.writePrivate(try encoder.encode(registry), to: url)
     }
 
-    public func isVerifiedForMutations(plugin: LoadedPlugin, executablePath: String) -> Bool {
+    public func isVerifiedForMutations(
+        plugin: LoadedPlugin,
+        executablePath: String,
+        pinnedExecutableSHA256: String? = nil,
+        verifyLiveDiskHash: Bool = true
+    ) -> Bool {
         guard let receipt = loadReceipt(forPlugin: plugin.manifest.id),
               receipt.l2WritesVerified,
-              receipt.manifestSHA256 == plugin.manifestSHA256,
-              let liveSHA = Self.fileSHA256Hex(atPath: executablePath) else {
+              receipt.manifestSHA256 == plugin.manifestSHA256 else {
             return false
         }
-        return receipt.candidateSHA256.lowercased() == liveSHA.lowercased()
+        let expected = receipt.candidateSHA256.lowercased()
+        if let pinnedSHA = pinnedExecutableSHA256 {
+            guard pinnedSHA.lowercased() == expected else { return false }
+            if !verifyLiveDiskHash { return true }
+        }
+        guard let liveSHA = Self.fileSHA256Hex(atPath: executablePath) else { return false }
+        return liveSHA.lowercased() == expected
     }
 
+    /// Streams the file in 64 KiB chunks so large binaries never allocate whole-file buffers in RAM.
     public static func fileSHA256Hex(atPath path: String) -> String? {
         let resolved = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath()
-        guard let data = try? Data(contentsOf: resolved) else { return nil }
-        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard let handle = try? FileHandle(forReadingFrom: resolved) else { return nil }
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while true {
+            let chunk: Data?
+            do {
+                chunk = try handle.read(upToCount: 65_536)
+            } catch {
+                return nil
+            }
+            guard let data = chunk, !data.isEmpty else { break }
+            hasher.update(data: data)
+        }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }

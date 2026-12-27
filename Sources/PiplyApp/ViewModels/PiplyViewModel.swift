@@ -147,13 +147,14 @@ final class PiplyViewModel {
         self.paths = paths
         self.configStore = ConfigStore(paths: paths, writeLease: writeLease)
         self.instanceStore = InstanceStore(paths: paths, writeLease: writeLease)
-        self.registry = PluginRegistry(paths: paths)
+        self.registry = PluginRegistry(paths: paths, writeLease: writeLease)
         self.supervisor = supervisor
         let insp = DarwinProcessInspector()
         self.inspector = insp
         self.capabilityEngine = CapabilityEngine(
             prover: DarwinPeerIdentityProver(inspector: insp),
-            acceptanceStore: UpgradeAcceptanceStore(paths: paths)
+            acceptanceStore: UpgradeAcceptanceStore(paths: paths),
+            writeLease: writeLease
         )
         self.verifier = SOCKS5Verifier(ownershipChecker: insp)
         self.envDiagnostics = EnvironmentDiagnosticsSnapshot.placeholder(paths: paths)

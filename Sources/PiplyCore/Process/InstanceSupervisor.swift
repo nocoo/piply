@@ -8,6 +8,8 @@ public struct InstanceRuntimeSnapshot: Sendable, Codable, Equatable {
     public let pid: Int32?
     public let generation: Int?
     public let launchId: String?
+    public let manifestSHA256: String?
+    public let executableSHA256: String?
     public let owner: String?
     public let logSignal: LogSignalRule?
 
@@ -18,6 +20,8 @@ public struct InstanceRuntimeSnapshot: Sendable, Codable, Equatable {
         pid: Int32? = nil,
         generation: Int? = nil,
         launchId: String? = nil,
+        manifestSHA256: String? = nil,
+        executableSHA256: String? = nil,
         owner: String? = nil,
         logSignal: LogSignalRule? = nil
     ) {
@@ -27,6 +31,8 @@ public struct InstanceRuntimeSnapshot: Sendable, Codable, Equatable {
         self.pid = pid
         self.generation = generation
         self.launchId = launchId
+        self.manifestSHA256 = manifestSHA256
+        self.executableSHA256 = executableSHA256
         self.owner = owner
         self.logSignal = logSignal
     }
@@ -37,6 +43,7 @@ public final class InstanceSupervisor: @unchecked Sendable {
     let registry: PluginRegistry
     let instanceStore: InstanceStore
     let shutdownStore: InstanceStore
+    let writeLease: OwnerWriteLease?
     let launchBuilder: InstanceLaunchBuilder
     let spawner: GatedSpawner
     let inspector: any ProcessInspecting
@@ -70,9 +77,10 @@ public final class InstanceSupervisor: @unchecked Sendable {
         writeLease: OwnerWriteLease? = nil
     ) {
         self.paths = paths
-        self.registry = registry ?? PluginRegistry(paths: paths)
+        self.registry = registry ?? PluginRegistry(paths: paths, writeLease: writeLease)
         self.instanceStore = InstanceStore(paths: paths, writeLease: writeLease)
         self.shutdownStore = InstanceStore(paths: paths)
+        self.writeLease = writeLease
         self.launchBuilder = InstanceLaunchBuilder(paths: paths, ownerTag: ownerTag)
         self.spawner = GatedSpawner()
         self.inspector = inspector

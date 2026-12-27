@@ -132,7 +132,8 @@ public struct InstanceLaunchBuilder: Sendable {
             pinnedConfigMode: instance.configSource.modeKey,
             pinnedEndpointsResolved: true,
             pinnedMetricsEndpoint: instance.metricsEndpoint,
-            pinnedControlEndpoint: instance.controlEndpoint
+            pinnedControlEndpoint: instance.controlEndpoint,
+            executableSHA256: UpgradeAcceptanceStore.fileSHA256Hex(atPath: meta.exePath)
         )
     }
 

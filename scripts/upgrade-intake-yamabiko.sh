@@ -113,8 +113,14 @@ printf '%s\n' "$INSPECT_JSON" | jq -e --arg bin "$CANON_BIN" --arg raw "$BIN_PAT
 CANARY_PID="$(printf '%s\n' "$INSPECT_JSON" | jq -r '.data.snapshot.pid')"
 CANARY_GEN="$(printf '%s\n' "$INSPECT_JSON" | jq -r '.data.snapshot.generation // 0')"
 CANARY_LAUNCH_ID="$(printf '%s\n' "$INSPECT_JSON" | jq -r '.data.snapshot.launchId // ""')"
-if [[ -z "$CANARY_LAUNCH_ID" || "$CANARY_GEN" -le 0 ]]; then
-    echo "ERROR: Canary snapshot missing launchId or generation." >&2
+CANARY_MANIFEST_SHA="$(printf '%s\n' "$INSPECT_JSON" | jq -r '.data.snapshot.manifestSHA256 // ""')"
+CANARY_EXE_SHA="$(printf '%s\n' "$INSPECT_JSON" | jq -r '.data.snapshot.executableSHA256 // ""')"
+if [[ -z "$CANARY_LAUNCH_ID" || "$CANARY_GEN" -le 0 || -z "$CANARY_MANIFEST_SHA" || -z "$CANARY_EXE_SHA" ]]; then
+    echo "ERROR: Canary snapshot missing launchId, generation, manifestSHA256, or executableSHA256." >&2
+    exit 1
+fi
+if [[ "$CANARY_EXE_SHA" != "$SHA256" ]]; then
+    echo "ERROR: Canary launch executableSHA256 '$CANARY_EXE_SHA' does not match candidate SHA-256 '$SHA256'." >&2
     exit 1
 fi
 LIVE_COMM="$(ps -p "$CANARY_PID" -o comm= 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
@@ -131,19 +137,23 @@ fi
 DOCTOR_JSON="$(PIPLY_TEST_MODE=1 "$PIPLY_BIN" --config-dir "$CONFIG_DIR" plugin doctor yamabiko --instance "$INSTANCE_ID" --json)"
 printf '%s\n' "$DOCTOR_JSON"
 
-# Re-verify canary launch identity AFTER doctor so a mid-intake restart/replacement cannot pass (R3-P1-08).
+# Re-verify canary launch identity & immutable digests AFTER doctor (R3-P1-08/R4-P1-05).
 AFTER_JSON="$(PIPLY_TEST_MODE=1 "$PIPLY_BIN" --config-dir "$CONFIG_DIR" inspect "$INSTANCE_ID" --json)"
 printf '%s\n' "$AFTER_JSON" | jq -e \
     --argjson pid "$CANARY_PID" \
     --argjson gen "$CANARY_GEN" \
-    --arg lid "$CANARY_LAUNCH_ID" '
+    --arg lid "$CANARY_LAUNCH_ID" \
+    --arg msha "$CANARY_MANIFEST_SHA" \
+    --arg esha "$CANARY_EXE_SHA" '
     .ok == true
     and .data.snapshot.observedState == "running"
     and .data.snapshot.pid == $pid
     and .data.snapshot.generation == $gen
     and .data.snapshot.launchId == $lid
+    and .data.snapshot.manifestSHA256 == $msha
+    and .data.snapshot.executableSHA256 == $esha
 ' >/dev/null || {
-    echo "ERROR: Canary launch identity changed during intake (expected pid=$CANARY_PID gen=$CANARY_GEN launchId=$CANARY_LAUNCH_ID)." >&2
+    echo "ERROR: Canary launch identity or pinned digests changed during intake." >&2
     exit 1
 }
 AFTER_COMM="$(ps -p "$CANARY_PID" -o comm= 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' || true)"
@@ -180,12 +190,8 @@ jq -n \
     exit 1
 }
 
-MANIFEST_SHA="$(PIPLY_TEST_MODE=1 "$PIPLY_BIN" --config-dir "$CONFIG_DIR" plugin list --json \
-    | jq -r '.data | map(select(.id == "yamabiko")) | first | .manifestSHA256 // ""')"
-if [[ -z "$MANIFEST_SHA" ]]; then
-    echo "ERROR: Unable to read yamabiko manifestSHA256 from plugin list." >&2
-    exit 1
-fi
+MANIFEST_SHA="$CANARY_MANIFEST_SHA"
+SHA256="$CANARY_EXE_SHA"
 
 OUT_PATH="${ACCEPTANCE_OUT:-${CONFIG_DIR%/}/accepted-upgrades.json}"
 GENERATED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"

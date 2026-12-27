@@ -265,7 +265,10 @@ extension InstanceSupervisor {
         case .alive:
             break
         }
-        _ = kill(identity.pid, SIGTERM)
+        let activeLease = isShuttingDown() ? nil : writeLease
+        try OwnerWriteLease.run(activeLease) {
+            _ = kill(identity.pid, SIGTERM)
+        }
         if try waitForConfirmedExit(identity: identity, timeoutSec: timeoutSec, matchExecutable: matchExecutable) {
             return
         }
@@ -281,7 +284,9 @@ extension InstanceSupervisor {
         case .alive:
             break
         }
-        _ = kill(identity.pid, SIGKILL)
+        try OwnerWriteLease.run(activeLease) {
+            _ = kill(identity.pid, SIGKILL)
+        }
         if !(try waitForConfirmedExit(identity: identity, timeoutSec: 2.0, matchExecutable: matchExecutable)) {
             throw PiplyError(code: .gracefulTimeout, message: "Process \(identity.pid) survived termination timeout.")
         }
@@ -383,6 +388,8 @@ extension InstanceSupervisor {
             pid: pid,
             generation: record?.generation,
             launchId: record?.launchId,
+            manifestSHA256: record?.manifestSHA256,
+            executableSHA256: record?.executableSHA256,
             owner: record?.owner,
             logSignal: signal
         )
@@ -419,10 +426,13 @@ extension InstanceSupervisor {
     }
 
     func writePidState(_ state: RuntimePidState) throws {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(state)
-        try AtomicFileWriter.writePrivate(data, to: paths.pidStateURL(for: state.instanceId))
+        let activeLease = isShuttingDown() ? nil : writeLease
+        try OwnerWriteLease.run(activeLease) {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            let data = try encoder.encode(state)
+            try AtomicFileWriter.writePrivate(data, to: paths.pidStateURL(for: state.instanceId))
+        }
     }
 
     public func beginShutdown() {

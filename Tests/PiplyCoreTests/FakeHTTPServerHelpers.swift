@@ -204,3 +204,24 @@ final class RoutingTCPHTTPServer: @unchecked Sendable {
         Darwin.close(listenFd)
     }
 }
+
+func makeAcceptedCapabilityEngine(
+    paths: ConfigPaths,
+    plugin: LoadedPlugin,
+    executablePath: String,
+    prover: any PeerIdentityProving = DarwinPeerIdentityProver()
+) throws -> CapabilityEngine {
+    try paths.ensureDirectories()
+    let sha = UpgradeAcceptanceStore.fileSHA256Hex(atPath: executablePath) ?? ""
+    let store = UpgradeAcceptanceStore(paths: paths)
+    try store.saveReceipt(UpgradeAcceptanceReceipt(
+        pluginId: plugin.manifest.id,
+        candidatePath: executablePath,
+        candidateSHA256: sha,
+        manifestSHA256: plugin.manifestSHA256,
+        wireVersion: "8",
+        versionHeader: "yamabiko test wire=8",
+        l2WritesVerified: true
+    ))
+    return CapabilityEngine(prover: prover, acceptanceStore: store)
+}

@@ -104,9 +104,9 @@ struct PiplyAppMain {
         supervisor: InstanceSupervisor,
         writeLease: OwnerWriteLease
     ) -> Bool {
-        // Freeze new mutations, drain accepted IPC workers, revoke write lease, then sweep (R3-P1-05).
+        // Freeze new mutations, drain accepted IPC workers, revoke & drain write barrier, then sweep (R4-P1-03).
         let drained = server.beginShutdownAndDrain(timeoutSec: 4.0)
-        writeLease.revoke()
+        let leaseDrained = writeLease.revokeAndDrain(timeoutSec: 4.0)
         supervisor.beginShutdown()
         let rawPolicy = (try? ConfigStore(paths: paths).load().quitPolicy) ?? .stop
         // Non-interactive headless owner explicitly resolves `.ask` to `.stop`.
@@ -128,12 +128,12 @@ struct PiplyAppMain {
             )
             return res?.outcome == .applied
         }
-        if !drained {
-            FileHandle.standardError.write(Data("warning: headless IPC drain timed out before shutdown\n".utf8))
+        if !drained || !leaseDrained {
+            FileHandle.standardError.write(Data("warning: headless IPC/lease drain timed out before shutdown\n".utf8))
         }
         for residual in residuals {
             FileHandle.standardError.write(Data("shutdown residual: \(residual)\n".utf8))
         }
-        return drained && residuals.isEmpty
+        return drained && leaseDrained && residuals.isEmpty
     }
 }
