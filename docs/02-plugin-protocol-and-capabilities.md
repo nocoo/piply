@@ -94,7 +94,7 @@
 
 - 支持两种仅限本机的端点：`loopbackTCP(host, port)`（`AF_INET` / `AF_INET6`，拒绝非 loopback 地址）与 `unixSocket(canonicalAbsolutePath)`（`AF_UNIX`，固定发送 `Host: localhost`）。
 - 完整支持非阻塞/部分读写、HTTP/1.1 状态行与大小写不敏感 Header 解析、`Content-Length` / `Transfer-Encoding: chunked` / EOF 完结、最大响应字节上限（防 OOM）、总请求截止时间、Swift Task 取消与确定性关闭。
-- **硬性安全限制**：禁用代理、**严禁跟随重定向（3xx 视为非成功并直接返回）**、禁用 Cookie/缓存/默认凭据。
+- **硬性安全限制**：禁用环境 HTTP 转发、**严禁跟随重定向（3xx 视为非成功并直接返回）**、禁用 Cookie/缓存/默认凭据。
 
 ### 6.2 连接级（Per-Descriptor）端点身份强证明
 

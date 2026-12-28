@@ -6,15 +6,15 @@
 
 ## 1. 产品定位与职责边界
 
-**Piply** 是一款面向 macOS 14+（Apple Silicon `arm64`）的极简、极低资源占用、插件化 **本地 / 局域网 SOCKS5 代理端点管理器**，由共享同一 `PiplyCore` 内核的双生原生产物构成：
+**Piply** 是一款面向 macOS 14+（Apple Silicon `arm64`）的极简、极低资源占用、插件化 **本地 / 局域网多协议统一 SOCKS5 端点管理器**，将不同底层传输协议统一封装为本机标准 `RFC 1928` SOCKS5 入口，由共享同一 `PiplyCore` 内核的双生原生产物构成：
 
 - **`Piply.app`**（可执行体 `PiplyApp`）：无特权、零沙盒、纯原生 AppKit + SwiftUI 菜单栏应用（`LSUIElement = true`、`NSStatusItem` + 无边框毛玻璃悬浮面板 + 按需懒加载管理工作台）。
 - **`piply`**（可执行体 `piply`）：位于 `Piply.app/Contents/MacOS/piply` 的轻量 C-shim 分发器，通过 `execv` 复用 `PiplyApp` 主体二进制并自动进入 CLI 模式，避免重复链接 Swift 运行时，支持人类可读输出、`--json` 机器信封与 `--skill` 内置 Agent 手册。
 
 ### 明确的非目标（Out of Scope）
 
-- **零系统接管与零特权**：不请求 root，不创建虚拟网卡（`utun`），不修改 macOS 系统代理设置，不引入 System Extension。
-- **下游协议中立**：仅提供标准本地/局域网 SOCKS5（及被管传输插件自带的本地 HTTP）代理端点管理、生命周期守护、SOCKS5 协议验证与可插拔观测控制；不耦合或改写任何外部路由客户端配置。
+- **零系统接管与零特权**：不请求 root，不创建虚拟网卡（`utun`），不修改 macOS 系统网络设置，不引入 System Extension。
+- **下游协议中立**：仅提供标准本地/局域网 SOCKS5（及被管传输插件自带的本地 HTTP）端点管理、生命周期守护、SOCKS5 协议验证与可插拔观测控制；不耦合或改写任何外部客户端配置。
 - **零协议硬编码**：`PiplyCore` 与 `PiplyApp` 不含任何针对特定传输客户端（如 `yamabiko`）的硬编码分支，全部遥测展示与运行期管理均由声明式插件清单驱动。
 - **仅 Apple Silicon `arm64`**：不构建 `x86_64` 或 universal 二进制。
 
@@ -50,7 +50,7 @@ flowchart TB
         PLG["PluginEngine (版本化 Schema 校验 + 信任锁 + 类型化模板渲染)"]
         PROC["ProcessSupervisor (单会话门控 Spawn + 亲生/认领双回收 + 退避状态机)"]
         SOCKS["SOCKS5Verifier (5 阶段分层验证: 归属/握手/认证/CONNECT/回环收发)"]
-        HTTP["LocalHTTPTransport (Darwin AF_UNIX + Loopback HTTP/1.1 · 零重定向/零代理)"]
+        HTTP["LocalHTTPTransport (Darwin AF_UNIX + Loopback HTTP/1.1 · 零重定向/直连)"]
         CAPS["CapabilityEngine (effectClass 隔离 + 连接级端点强证明 + 契约漂移诊断)"]
         IPC["ControlSocket (piply.sock 0600 · PEERCRED · 有界帧 · requestId 去重)"]
         CLI["CLIRouter & EmbeddedSkill (唯一 CLI 入口 · 退出码 0..5)"]

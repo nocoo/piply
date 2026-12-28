@@ -24,6 +24,7 @@ Docs: [Index](docs/README.md) · [Architecture](docs/01-overview-and-architectur
 
 ## Project Skills
 
+- `.agents/skills/piply-setup/SKILL.md`: first-time installation, CLI linking, directory hygiene, and registering initial local SOCKS5 endpoints.
 - `.agents/skills/piply-ops/SKILL.md`: day-to-day CLI observation, lifecycle, SOCKS5 probing, and safe L2 operations.
 - `.agents/skills/piply-yamabiko/SKILL.md`: adding `yamabiko` server configs/instances, upgrading `darwin-arm64` binaries safely, and handling upstream API drift.
 - `.agents/skills/piply-plugin-author/SKILL.md`: authoring declarative plugins, capability schemas, synthetic fixtures, and contract drift fixes.

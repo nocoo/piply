@@ -74,6 +74,7 @@
 
 | Skill | 职责边界与核心交付 |
 | --- | --- |
+| **`.agents/skills/piply-setup/SKILL.md`** | 新用户首装引导手册：构建与安装 `Piply.app`、软链 `piply` CLI、推荐目录与 `0600` 私密文件布局、首个 `ssh-socks` 或外部配置传输实例注册与连通验证、常见初始化排障。 |
 | **`.agents/skills/piply-ops/SKILL.md`** | 日常运维 Agent 手册：观测实例、启停、SOCKS5 5 阶段探活、端口冲突处置、`INDETERMINATE` 状态下禁止盲重试的对账流程、以及用户显式发起的 L2 操作。 |
 | **`.agents/skills/piply-yamabiko/SKILL.md`** | `yamabiko` 维护与升级手册：<br>1. 严格区分「编辑远端配置」与「登记/修改 Piply 实例」，要求 `{0400, 0600}` 私密文件隔离、显式端点元数据与 `bindPolicy`；<br>2. **上游 `darwin-arm64` 二进制升级 Runbook**：授权变更窗口 → 版本化压缩包与精确 `SHA256SUMS` 校验 → `-version` / wire protocol 核验 → 隔离金丝雀运行 + `scripts/upgrade-intake-yamabiko.sh` 被动契约比对 → 失败一键回滚至上一版本二进制与兼容配置；严禁把真实配置、生成的密钥或原始响应写进对话或 Fixture。 |
 | **`.agents/skills/piply-plugin-author/SKILL.md`** | 插件开发与漂移修复手册：编写版本化 `manifest.json`、配置 `effectClass` 与 `projection`、构造合成 Fixture 与 L3 Fake Server 回归测试；承接 `piply-ops`/`piply-yamabiko` 递交的脱敏漂移报告并交付通过 `plugin validate` 与测试的更新清单。 |

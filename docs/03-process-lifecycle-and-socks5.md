@@ -99,7 +99,7 @@
 | **1. `listenerOwnership`** | Darwin `libproc` 核验目标监听套接字属于本受管实例（或其已验证子进程） | 杜绝无关本地进程冒充通过握手 |
 | **2. `greeting`** | RFC 1928 `VER=5` 协商、校验服务端返回方法与 `0xFF` 拒绝、记录耗时 | 返回 `0x02` 时独立标为 `authRequired`（不误报宕机） |
 | **3. `auth`** | 如启用 RFC 1929 账密验证，校验版本 `0x01`、长度边界与状态字节 | 测试仅使用隔离合成凭据，严禁硬编码或回显真实密码 |
-| **4. `connect`** | 发送 RFC 1928 `CONNECT`（域名透传代理端解析），严格校验 `VER`、`REP`、`RSV == 0` 及 IPv4 / Domain / IPv6 三种变长 `BND.ADDR` + `BND.PORT` | 仅证明目标隧道建立成功 |
+| **4. `connect`** | 发送 RFC 1928 `CONNECT`（域名透传服务端解析），严格校验 `VER`、`REP`、`RSV == 0` 及 IPv4 / Domain / IPv6 三种变长 `BND.ADDR` + `BND.PORT` | 仅证明目标隧道建立成功 |
 | **5. `roundTrip`** | 仅在指定可控回显目标（`--echo-target`）时验证随机 nonce 双向收发一致性 | 证明真实应用数据转发畅通，捕获“握手成功但无转发”故障 |
 
 ### 4.2 M1 Loopback 绑定强执行（Fail Closed）

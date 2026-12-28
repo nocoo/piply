@@ -7,25 +7,39 @@ description: "Maintain yamabiko server configurations, register/update Piply yam
 
 Use this skill whenever adding a new `yamabiko` server configuration, registering a `yamabiko` instance in Piply, or upgrading the `yamabiko` `darwin-arm64` binary.
 
-## Strict Separation of Concerns
+## Strict Separation of Concerns & Directory Hygiene
 
-1. **Upstream server configuration** (private `0600` files outside the Piply repo, e.g. `~/.config/yamabiko/<id>.toml`) holds connection parameters and credentials. Never commit, print, or copy secret values into Piply JSON files, transcripts, or test fixtures.
-2. **Piply instance registry** (`instances.json`) stores only nonsecret metadata: `id`, `plugin: "yamabiko"`, `configSource: externalConfig` (absolute canonical path), `socksEndpoint`, optional `metricsEndpoint` / `controlEndpoint`, and `bindPolicy`.
+1. **Upstream transport configuration** (private `0600` files outside the Piply repo, recommended `~/.config/yamabiko/<id>.toml`) holds connection parameters and credentials. Never commit, print, or copy secret values into Piply JSON files, transcripts, or test fixtures.
+2. **Transport binary** (recommended `~/.local/bin/yamabiko` or `/opt/homebrew/bin/yamabiko`, mode `0755`, `arm64` only) stays outside temporary research directories so Piply instances never depend on ephemeral folders.
+3. **Piply instance registry** (`~/Library/Application Support/Piply/instances.json`) stores only nonsecret metadata: `id`, `plugin: "yamabiko"`, `configSource: externalConfig` (absolute canonical path), `executableOverride` (optional), `socksEndpoint`, optional `metricsEndpoint` / `controlEndpoint`, and `bindPolicy`.
+
+### Port Alignment Checklist
+
+Ensure the loopback addresses in `<id>.toml` match the flags passed to `piply add` / `piply set`:
+
+| TOML Field | Piply CLI Flag | Example | Notes |
+| --- | --- | --- | --- |
+| `socks` (or local listen) | `--socks` | `127.0.0.1:10808` | Required; must stay on loopback for `loopbackOnly` |
+| `metrics` | `--metrics` | `127.0.0.1:19302` | Optional; enables passive RTT/loss/speed telemetry |
+| `control` | `--control` | `127.0.0.1:19402` or `unix:/path.sock` | Optional; enables L2 status/exits/flows/graceful quit |
 
 ## Workflow A · Add a New Yamabiko Instance (External Config)
 
-1. Verify the external TOML file is a regular, non-symlink file owned by the current user with strict permissions (`chmod 600 <path>` — Piply enforces `(st_mode & 0o7777) in {0o400, 0o600}`).
+1. Verify the external TOML file is a regular, non-symlink file owned by the current user with strict permissions (`chmod 600 ~/.config/yamabiko/<id>.toml` — Piply enforces `(st_mode & 0o7777) in {0o400, 0o600}`).
 2. Pick unused loopback ports for `socks` (e.g. `127.0.0.1:10811`) and optional `metrics` / `control` (`127.0.0.1:<port>` or private `0700` Unix socket path `<= 103` bytes). Confirm no conflict via `piply ls --json`.
 3. Register the instance in Piply:
    ```sh
    piply add \
      --id <instance-id> \
+     --name "<Display Name>" \
      --plugin yamabiko \
      --config-mode external \
-     --config-file <abs-0600-toml-path> \
+     --config-file "$HOME/.config/yamabiko/<instance-id>.toml" \
+     --executable "$HOME/.local/bin/yamabiko" \
      --socks 127.0.0.1:<socks-port> \
      --metrics 127.0.0.1:<metrics-port> \
      --bind-policy loopbackOnly \
+     --auto-start \
      --json
    ```
    *(Add `--control 127.0.0.1:<control-port>` or `--control unix:<abs-sock-path>` only when enabled in the TOML.)*
