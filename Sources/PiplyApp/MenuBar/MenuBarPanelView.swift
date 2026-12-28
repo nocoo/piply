@@ -72,7 +72,7 @@ struct MenuBarPanelView: View {
             Divider().opacity(0.45)
             footerBar
         }
-        .padding(14)
+        .padding(12)
         .padding(.bottom, 2)
     }
 
@@ -245,12 +245,12 @@ private struct MenuBarInstanceCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 7) {
             topRow
             bottomRow
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 11)
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
         .background {
             RoundedRectangle(cornerRadius: PiplyTheme.cardRadius, style: .continuous)
                 .fill(PiplyTheme.surface.opacity(hovered ? 0.9 : 0.74))
@@ -296,7 +296,7 @@ private struct MenuBarInstanceCard: View {
     }
 
     private var bottomRow: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 4) {
             metricsCluster
             Spacer(minLength: 4)
             actionCluster
@@ -305,29 +305,42 @@ private struct MenuBarInstanceCard: View {
 
     @ViewBuilder
     private var metricsCluster: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 5) {
             if let signal = snapshot.logSignal {
-                PiplyStatusPill(
+                compactBadge(
                     text: signal.badge,
                     tint: signal.severity == .ok ? PiplyTheme.success : PiplyTheme.caution
                 )
             } else if !isRunning {
-                PiplyStatusPill(text: snapshot.observedState.rawValue.capitalized, tint: statusColor)
+                compactBadge(text: snapshot.observedState.rawValue.capitalized, tint: statusColor)
             }
             if isRunning, let rtt = telemetry?.rttMs, rtt > 0 {
                 Text("\(Int(rtt.rounded()))ms")
-                    .font(PiplyTheme.mono.monospacedDigit())
+                    .font(.system(size: 10.5, design: .monospaced).monospacedDigit())
                     .foregroundStyle(PiplyTheme.detail)
+                    .lineLimit(1)
+                    .fixedSize()
             }
             if isRunning, let tel = telemetry, tel.hasActiveTraffic {
                 liveTrafficBadges(tel)
             } else if let rep = probeReport, !isRunning || telemetry?.rttMs == nil {
-                PiplyStatusPill(
+                compactBadge(
                     text: rep.isHealthy ? "Probe OK" : "Probe Fail",
                     tint: rep.isHealthy ? PiplyTheme.success : PiplyTheme.danger
                 )
             }
         }
+    }
+
+    private func compactBadge(text: String, tint: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(tint)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 6)
+            .frame(height: 19)
+            .background(tint.opacity(0.13), in: Capsule())
     }
 
     private func liveTrafficBadges(_ tel: InstanceTelemetryState) -> some View {
@@ -338,42 +351,50 @@ private struct MenuBarInstanceCard: View {
         let lossTint = loss > 2.0 ? PiplyTheme.danger : (loss > 0.2 ? PiplyTheme.caution : PiplyTheme.success)
         return HStack(spacing: 5) {
             Text(speedText)
-                .font(.system(size: 11, weight: .semibold, design: .monospaced).monospacedDigit())
+                .font(.system(size: 10.5, weight: .semibold, design: .monospaced).monospacedDigit())
                 .foregroundStyle(PiplyTheme.accent)
+                .lineLimit(1)
+                .fixedSize()
             if tel.lossPct != nil {
                 Text(Self.formatLoss(loss))
                     .font(.system(size: 10.5, weight: .medium, design: .monospaced).monospacedDigit())
                     .foregroundStyle(lossTint)
+                    .lineLimit(1)
+                    .fixedSize()
             }
         }
     }
 
     private var actionCluster: some View {
-        HStack(spacing: 5) {
+        HStack(spacing: 4) {
             Button(action: onCopy) {
-                HStack(spacing: 3) {
+                HStack(spacing: 2.5) {
                     Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: 9, weight: .semibold))
                     Text(copied ? "Copied" : "Copy")
-                        .font(.system(size: 10.5, weight: .medium))
+                        .font(.system(size: 10, weight: .medium))
+                        .lineLimit(1)
                 }
                 .foregroundStyle(copied ? PiplyTheme.success : PiplyTheme.detail)
-                .padding(.horizontal, 7)
-                .frame(height: 22)
+                .padding(.horizontal, 6)
+                .frame(height: 20)
                 .background(PiplyTheme.inset.opacity(0.76), in: Capsule())
                 .contentShape(Capsule())
+                .fixedSize()
             }
             .buttonStyle(PressFeedback())
             .help("Copy socks5://\(snapshot.instance.socksEndpoint.displayString)")
 
             Button(action: onOpenDetail) {
                 Text("Logs")
-                    .font(.system(size: 10.5, weight: .medium))
+                    .font(.system(size: 10, weight: .medium))
+                    .lineLimit(1)
                     .foregroundStyle(PiplyTheme.detail)
-                    .padding(.horizontal, 7)
-                    .frame(height: 22)
+                    .padding(.horizontal, 6)
+                    .frame(height: 20)
                     .background(PiplyTheme.inset.opacity(0.76), in: Capsule())
                     .contentShape(Capsule())
+                    .fixedSize()
             }
             .buttonStyle(PressFeedback())
             .help("Open instance details and logs")
@@ -405,9 +426,9 @@ private struct MenuBarInstanceCard: View {
             }
         } label: {
             Image(systemName: "ellipsis")
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 10.5, weight: .semibold))
                 .foregroundStyle(PiplyTheme.detail)
-                .frame(width: 22, height: 22)
+                .frame(width: 20, height: 20)
                 .background(PiplyTheme.inset.opacity(0.76), in: Circle())
                 .contentShape(Circle())
         }
