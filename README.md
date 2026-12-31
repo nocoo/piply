@@ -1,43 +1,38 @@
-# Piply
+<p align="center"><img src="logo.png" width="128" alt="Piply logo" /></p>
+<h1 align="center">Piply</h1>
+<p align="center">原生 macOS 菜单栏与 CLI：统一管理本机或局域网的 SOCKS5 传输端点。</p>
+<p align="center"><a href="docs/README.en.md">English</a></p>
 
-Lightweight, zero-privilege, Apple Silicon (`arm64`) macOS 14+ menu bar and CLI manager that unifies heterogeneous local transport protocols behind standard loopback/LAN SOCKS5 (`RFC 1928`) endpoints.
+## 这是什么
 
-- **Native & Ultra-Light**: Pure Swift 6 / SwiftPM, zero third-party Swift dependencies, zero Xcode project files, single `arm64` release bundle (`< 8 MB`) targeting `< 25 MiB` idle `phys_footprint` and zero background polling when hidden.
-- **Declarative Transport Plugins**: Wrap local CLI transports via versioned JSON manifests — `L1` process supervision, loopback bind enforcement, and 5-stage `RFC 1928` SOCKS5 verification, plus optional `L2` passive telemetry and peer-authenticated local control actions.
-- **Unified App + CLI**: `Piply.app` (`PiplyApp`) menu bar app paired with a companion `piply` CLI shim sharing `PiplyCore` over an authenticated local Unix domain socket.
+Piply 将不同的本地传输程序统一为标准 SOCKS5（RFC 1928）端点。它面向需要在 macOS 上管理本机或局域网传输的使用者；不提供公共代理、系统级 VPN 或路由劫持。应用 `Piply.app` 与命令行 `piply` 共用核心，后者通过经身份验证的本地 Unix 域套接字访问应用。
 
-## Setup (New Users)
+## 功能
 
-### 1. Build & Install `Piply.app`
+- 原生 Swift 6 / SwiftPM，零第三方 Swift 依赖；macOS 14+、Apple Silicon（`arm64`）。
+- 统一管理声明式 JSON 传输插件；内置 `ssh-socks` 与 `yamabiko`。
+- 进程托管、自动启动、日志脱敏，以及 5 阶段 SOCKS5 验证；可选的被动遥测和对等身份验证控制由插件声明。
+- `Piply.app` 菜单栏与 `piply` CLI；隐藏时不做后台轮询。发布包体积目标小于 8 MB，空闲 `phys_footprint` 目标小于 25 MiB。
+
+## 使用
+
+### 安装与 CLI
 
 ```sh
-# macOS 14+ Apple Silicon (arm64), Swift 6 toolchain
-DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer bash scripts/build.sh
-
-rm -rf /Applications/Piply.app
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer bash scripts/build.sh --no-sign
+mkdir -p /Applications
 cp -R build/release/Piply.app /Applications/Piply.app
 open -a /Applications/Piply.app
-```
-
-### 2. Link the `piply` CLI
-
-Open **Piply → Settings → Install CLI**, or symlink directly:
-
-```sh
 mkdir -p "$HOME/.local/bin"
 ln -sf /Applications/Piply.app/Contents/MacOS/piply "$HOME/.local/bin/piply"
 piply --version && piply doctor --json
 ```
 
-### 3. Organize Local Binaries & Configs
+将 `~/.local/bin` 加入 `PATH`。也可在菜单栏选择 **Piply → Settings → Install CLI**；用实际签名身份替换 `--no-sign` 可构建签名版本。构建前请确保已安装完整 Xcode。将外部二进制放在 `~/.local/bin/` 或 `/opt/homebrew/bin/`；外部配置放在 `~/.config/<plugin>/`，目录权限为 `700`，配置文件必须是非符号链接的普通文件且权限为 `600` 或 `400`。Piply 仅在 `~/Library/Application Support/Piply/` 保存非秘密实例元数据和有界日志。
 
-- Place transport CLI binaries in `~/.local/bin/` (or `/opt/homebrew/bin/`).
-- Place private external configs in `~/.config/<plugin>/` with strict owner-only permissions (`chmod 700` directory, `chmod 600` regular non-symlink file).
-- Piply stores only non-secret instance metadata and bounded logs under `~/Library/Application Support/Piply/`.
+### 注册并验证端点
 
-### 4. Register & Verify Your First Endpoint
-
-Use the menu bar **`+`** button or `piply add`. For example, using the built-in `ssh-socks` plugin (zero extra binaries required):
+菜单栏 **`+`** 或 CLI 都可注册；以下使用内置 `ssh-socks`，需有可访问的 SSH 主机与系统 `ssh`：
 
 ```sh
 piply add \
@@ -50,42 +45,50 @@ piply add \
   --bind-policy loopbackOnly \
   --auto-start \
   --json
-
 piply start lab-ssh --json
 piply probe lab-ssh --json
 ```
 
-To wrap additional local transport binaries via declarative JSON manifests, inspect bundled plugins with `piply plugin list --json` or follow the project skills below.
+`piply plugin list --json` 查看插件；`piply --help` 查看完整命令；`piply --skill` 输出内置操作技能。
 
-## Project Skills
-
-AI agents and operators can use the repository skills under `.agents/skills/`:
-
-- [piply-setup](.agents/skills/piply-setup/SKILL.md) — First-time install, CLI linking, directory layout, and onboarding checks.
-- [piply-ops](.agents/skills/piply-ops/SKILL.md) — Day-to-day lifecycle, 5-stage SOCKS5 probing, redacted logs, and safe L2 actions.
-- [piply-plugin-author](.agents/skills/piply-plugin-author/SKILL.md) — Authoring declarative JSON transport plugins and validating schema contracts.
-
-## Documentation
-
-Detailed design documentation (Chinese): [docs/README.md](docs/README.md)
-
-- [01 · Overview & Architecture](docs/01-overview-and-architecture.md)
-- [02 · Plugin Protocol & Capabilities](docs/02-plugin-protocol-and-capabilities.md)
-- [03 · Process Lifecycle & SOCKS5 Verification](docs/03-process-lifecycle-and-socks5.md)
-- [04 · CLI & Project Skills Protocol](docs/04-cli-and-skills-protocol.md)
-- [05 · Native UI & Footprint Budget](docs/05-ui-and-footprint-design.md)
-- [06 · CI Gates, Testing & Roadmap](docs/06-ci-testing-and-roadmap.md)
-
-## Development
+## 开发
 
 ```sh
-# Install local git hooks
 bash scripts/setup-hooks.sh
-
-# Run isolated unit tests
-PIPLY_TEST_MODE=1 swift test --filter PiplyCoreTests
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift build
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer bash scripts/build.sh --no-sign
 ```
 
-## License
+| 路径 | 用途 |
+| --- | --- |
+| `Sources/PiplyApp/` | 原生菜单栏与工作台；`Resources/` 为应用元数据 |
+| `Sources/PiplyCLI/` | `piply` CLI 入口 |
+| `Sources/PiplyCore/` | 插件、进程、SOCKS5、IPC、配置与 CLI 核心 |
+| `Sources/PiplySpawnBridge/` | Darwin 进程桥接 |
+| `Tests/` | 单测、集成测试与端到端测试 |
+| `scripts/` | 构建、图标、覆盖率与质量门禁 |
 
-MIT — see [LICENSE](LICENSE).
+应用图标由 `scripts/make-icon.swift` 从根目录透明 `logo.png` 生成；无须单独维护二进制图标。
+
+## 测试
+
+```sh
+PIPLY_TEST_MODE=1 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
+```
+
+完整测试包括 `PiplyCoreTests`、`PiplyIntegrationTests` 和 `PiplyE2ETests`。端到端测试使用已构建的 `build/release/Piply.app`；若尚未构建，请先运行上节构建命令。测试使用隔离的短 `/tmp/piply-*` 路径，不操作用户配置。仓库门禁另设 `bash scripts/check-coverage.sh 90 90 85`。
+
+## 技术栈
+
+Swift 6、SwiftPM、AppKit / SwiftUI、Foundation、Darwin 进程与 IPC API；无第三方 Swift 包。标准 SOCKS5 与版本化 JSON 插件契约提供传输中立的边界。
+
+## 文档
+
+- [中文设计索引](docs/README.md) · [概述与架构](docs/01-overview-and-architecture.md)
+- [插件协议](docs/02-plugin-protocol-and-capabilities.md) · [进程与 SOCKS5](docs/03-process-lifecycle-and-socks5.md)
+- [CLI 与技能协议](docs/04-cli-and-skills-protocol.md) · [原生 UI](docs/05-ui-and-footprint-design.md) · [CI 与测试](docs/06-ci-testing-and-roadmap.md)
+- [安装技能](.agents/skills/piply-setup/SKILL.md) · [操作技能](.agents/skills/piply-ops/SKILL.md) · [插件开发技能](.agents/skills/piply-plugin-author/SKILL.md)
+
+## 许可证
+
+[MIT](LICENSE)。
