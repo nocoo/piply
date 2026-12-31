@@ -72,6 +72,8 @@ else
     cp -R "$PROJECT_DIR/Sources/PiplyCore/Resources/Plugins" "$RESOURCES_DIR/Plugins"
 fi
 
+cp "$PROJECT_DIR/Sources/PiplyApp/Resources/Logo.png" "$RESOURCES_DIR/Logo.png"
+cmp "$PROJECT_DIR/logo.png" "$RESOURCES_DIR/Logo.png"
 chmod +x "$MACOS_DIR/PiplyApp" "$MACOS_DIR/piply"
 
 for bin_check in "$MACOS_DIR/PiplyApp" "$MACOS_DIR/piply"; do
