@@ -76,42 +76,14 @@ enum PiplyTheme {
 
 @MainActor
 enum PiplyBrandLogo {
-    static let cachedImage: NSImage = render(size: 128)
-
-    private static func render(size: CGFloat) -> NSImage {
-        NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
-            let radius = size * 0.225
-            let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
-            let gradient = NSGradient(colors: [
-                NSColor(srgbRed: 0.14, green: 0.20, blue: 0.50, alpha: 1),
-                NSColor(srgbRed: 0.25, green: 0.33, blue: 0.86, alpha: 1),
-                NSColor(srgbRed: 0.10, green: 0.48, blue: 0.68, alpha: 1)
-            ])
-            gradient?.draw(in: path, angle: -42)
-
-            let pipe = NSBezierPath()
-            pipe.move(to: NSPoint(x: size * 0.24, y: size * 0.36))
-            pipe.line(to: NSPoint(x: size * 0.50, y: size * 0.64))
-            pipe.line(to: NSPoint(x: size * 0.76, y: size * 0.36))
-            NSColor(srgbRed: 0.58, green: 0.94, blue: 0.90, alpha: 0.95).setStroke()
-            pipe.lineWidth = size * 0.085
-            pipe.lineCapStyle = .round
-            pipe.lineJoinStyle = .round
-            pipe.stroke()
-
-            let nodeSize = size * 0.18
-            NSColor.white.setFill()
-            for pt in [
-                NSPoint(x: size * 0.24, y: size * 0.36),
-                NSPoint(x: size * 0.50, y: size * 0.64),
-                NSPoint(x: size * 0.76, y: size * 0.36)
-            ] {
-                let dot = NSRect(x: pt.x - nodeSize / 2, y: pt.y - nodeSize / 2, width: nodeSize, height: nodeSize)
-                NSBezierPath(ovalIn: dot).fill()
-            }
-            return true
+    static let cachedImage: NSImage = {
+        let bundled = Bundle.main.url(forResource: "Logo", withExtension: "png")
+        guard let url = bundled ?? Bundle.module.url(forResource: "Logo", withExtension: "png"),
+              let image = NSImage(contentsOf: url) else {
+            preconditionFailure("Missing bundled Piply logo")
         }
-    }
+        return image
+    }()
 }
 
 struct PiplyBrandLogoView: View {

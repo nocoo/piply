@@ -42,7 +42,8 @@ let package = Package(
             name: "PiplyApp",
             dependencies: ["PiplyCore"],
             path: "Sources/PiplyApp",
-            exclude: ["Resources"],
+            exclude: ["Resources/Info.plist", "Resources/PiplyApp.entitlements"],
+            resources: [.copy("Resources/Logo.png")],
             swiftSettings: [
                 .swiftLanguageMode(.v6)
             ]
