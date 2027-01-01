@@ -18,3 +18,9 @@ Incident and pitfall log for Piply.
   - `InstanceSupervisor.snapshot` must omit `record` when returning `.stopped` so a stale PID from a dead/mismatched `.pid.json` is never leaked to callers (like `SOCKS5Verifier`). Also, macOS `/usr/bin/python3` and `python3.9` are framework launcher stubs that re-exec `Python.app/Contents/MacOS/Python`, so E2E fixtures must resolve the leaf executable path directly.
   - On XNU, `execve()` closes `FD_CLOEXEC` descriptors slightly before `proc_pidpath(pid)` finishes transitioning from the pre-exec parent image to the target image; `verifyPostExecIdentity` briefly waits for `proc_pidpath` to leave the pre-exec image, and `rollbackPostExec` matches our own unreaped direct child by `(pid, uid, startTimeEpochUs)` (`matchExecutable: false`) so an in-flight `execve` path transition never causes rollback to skip `SIGTERM`/`SIGKILL`.
   - On Darwin, `proc_pidinfo(PROC_PIDTBSDINFO)` returns `0` AND `kill(pid, 0)` returns `0` for an unreaped zombie process; `DarwinProcessInspector.observeProcess` checks `sysctl(KERN_PROC_PID)` for `kp_proc.p_stat == SZOMB` and maps it to `.gone` so exited zombies are distinguished cleanly from genuinely unreadable `.unknown` targets.
+
+## 2027-01-01
+
+- **Hook invocation & binary drift comparison pitfalls**:
+  - `scripts/pre-push.sh` reads git pre-push refspec tuples from `stdin` (`while read ...`); invoking it directly without piping `refs/heads/main <head> refs/heads/main <remote>` blocks indefinitely on `stdin`. Always pipe the refspec explicitly and set `NotificationTimeoutSeconds` when running hook scripts manually.
+  - Disk binary drift detection (`binaryOutdated`) must hash `record.expectedExecutablePath` (the configured path on disk) rather than `record.executablePath` (`proc_pidpath`), otherwise symlink-swapped upgrades and shebang scripts hash the old resolved target or interpreter and miss disk updates.
