@@ -62,8 +62,11 @@ check_exact_wire() {
     python3 - "$VER_LINE" "$wire" <<'PY'
 import re, sys
 line, expected = sys.argv[1], sys.argv[2]
-# Match ONLY an explicit named wire field (wire=<N>, wire_version=<N>, wire:<N>, wire <N>), never product version tokens.
-m = re.search(r'(?i)(?:^|[\s(,;\[])wire(?:_version)?\s*(?:[:=]\s*|\s+)v?([A-Za-z0-9._-]+)(?=$|[\s),;\]])', line)
+# Match explicit named wire field (wire=<N>, wire_version=<N>, wire:<N>, wire <N>, wire protocol <N>).
+m = re.search(
+    r'(?i)(?:^|[\s(,;\[])wire(?:_version|\s+protocol)?\s*(?:[:=]\s*|\s+)v?([A-Za-z0-9._-]+)(?=$|[\s),;\]])',
+    line,
+)
 if not m:
     sys.exit(1)
 found = m.group(1)
