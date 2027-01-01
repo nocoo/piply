@@ -251,6 +251,163 @@ extension CLICommands {
         return policy
     }
 
+    static func hasAnyHealthCheckFlag(_ parsed: ParsedCLIArgs) -> Bool {
+        parsed.singleValue("--health-target") != nil
+            || parsed.singleValue("--health-http-path") != nil
+            || parsed.singleValue("--health-interval") != nil
+            || parsed.singleValue("--health-timeout") != nil
+            || parsed.singleValue("--health-failures") != nil
+    }
+
+    static func parseHealthCheck(
+        existing: HealthCheckConfig?,
+        parsed: ParsedCLIArgs
+    ) throws -> HealthCheckConfig? {
+        guard hasAnyHealthCheckFlag(parsed) else { return existing }
+        let target: HostPort
+        if let rawTarget = parsed.singleValue("--health-target") {
+            target = try HostPort.parse(rawTarget)
+        } else if let prev = existing?.target {
+            target = prev
+        } else {
+            throw PiplyError(
+                code: .invalidArgs,
+                message: "Health check configuration requires --health-target <host:port>."
+            )
+        }
+        var httpPath = existing?.httpPath
+        if let rawPath = parsed.singleValue("--health-http-path") { httpPath = rawPath }
+        var interval = existing?.intervalSec ?? 60
+        if let parsedInterval = try parsed.parsePositiveIntFlag("--health-interval", min: 5, max: 3600) {
+            interval = parsedInterval
+        }
+        var timeout = existing?.timeoutMs ?? 5000
+        if let parsedTimeout = try parsed.parsePositiveIntFlag("--health-timeout", min: 500, max: 60_000) {
+            timeout = parsedTimeout
+        }
+        var failures = existing?.failureThreshold ?? 3
+        if let parsedFailures = try parsed.parsePositiveIntFlag("--health-failures", min: 1, max: 20) {
+            failures = parsedFailures
+        }
+        let cfg = HealthCheckConfig(
+            enabled: true,
+            target: target,
+            httpPath: httpPath,
+            intervalSec: interval,
+            timeoutMs: timeout,
+            failureThreshold: failures
+        )
+        try cfg.validate()
+        return cfg
+    }
+
+    static func applySetInstanceMutations(_ inst: inout InstanceDefinition, parsed: ParsedCLIArgs) throws {
+        if let name = parsed.singleValue("--name") { inst.name = name }
+        if let socksRaw = parsed.singleValue("--socks") { inst.socksEndpoint = try HostPort.parse(socksRaw) }
+        if let mRaw = parsed.singleValue("--metrics") { inst.metricsEndpoint = try HostPort.parse(mRaw) }
+        if let cRaw = parsed.singleValue("--control") { inst.controlEndpoint = try LocalEndpoint.parse(cRaw) }
+        if let pol = parsed.singleValue("--bind-policy") { inst.bindPolicy = try parseBindPolicy(pol) }
+        if let exe = parsed.singleValue("--executable") { inst.executableOverride = exe }
+        if parsed.hasFlag("--auto-start") { inst.autoStart = true }
+        if parsed.hasFlag("--disable-health-check") {
+            inst.healthCheck = nil
+        } else if hasAnyHealthCheckFlag(parsed) {
+            inst.healthCheck = try parseHealthCheck(existing: inst.healthCheck, parsed: parsed)
+        }
+    }
+
+    static func formatSingleRestartWithProbe(
+        ctx: CLIContext,
+        inst: InstanceDefinition,
+        rec: RuntimePidState,
+        parsed: ParsedCLIArgs
+    ) -> CLIExecutionResult {
+        let report = probeSingleInstance(ctx: ctx, inst: inst, pidOverride: rec.pid)
+        let code: Int32 = report.isHealthy ? 0 : 1
+        if parsed.jsonOutput {
+            let payload = RestartWithProbePayload(state: rec, probe: report)
+            let env = CLIEnvelope(ok: report.isHealthy, command: "restart", data: payload)
+            return CLIExecutionResult(exitCode: code, stdout: CLIFormatter.encodeJSON(env) + "\n")
+        }
+        let probeStatus = report.isHealthy ? "ok" : "failed"
+        return CLIExecutionResult(
+            exitCode: code,
+            stdout: "Restarted \(inst.id) (pid=\(rec.pid ?? 0)) probe=\(probeStatus).\n"
+        )
+    }
+
+    static func restartAllInstances(
+        ctx: CLIContext,
+        timeoutSec: Int?,
+        waitProbe: Bool,
+        parsed: ParsedCLIArgs
+    ) throws -> CLIExecutionResult {
+        let instances = try ctx.instanceStore.list()
+        var items: [BatchActionItem] = []
+        var hadError = false
+        for inst in instances {
+            do {
+                let rec = try restartOne(ctx: ctx, inst: inst, timeoutSec: timeoutSec)
+                if waitProbe {
+                    let rep = probeSingleInstance(ctx: ctx, inst: inst, pidOverride: rec.pid)
+                    let itemOK = rep.isHealthy
+                    if !itemOK { hadError = true }
+                    items.append(BatchActionItem(
+                        instanceId: inst.id,
+                        ok: itemOK,
+                        pid: rec.pid,
+                        error: itemOK ? nil : rep.failureSummary,
+                        probe: rep
+                    ))
+                } else {
+                    items.append(BatchActionItem(instanceId: inst.id, ok: true, pid: rec.pid, error: nil))
+                }
+            } catch {
+                hadError = true
+                items.append(BatchActionItem(instanceId: inst.id, ok: false, pid: nil, error: "\(error)"))
+            }
+        }
+        let code: Int32 = hadError ? 1 : 0
+        if parsed.jsonOutput {
+            let env = CLIEnvelope(ok: !hadError, command: "restart", data: items)
+            return CLIExecutionResult(exitCode: code, stdout: CLIFormatter.encodeJSON(env) + "\n")
+        }
+        return CLIExecutionResult(exitCode: code, stdout: "Restarted \(items.filter(\.ok).count)/\(items.count).\n")
+    }
+
+    static func probeSingleInstance(
+        ctx: CLIContext,
+        inst: InstanceDefinition,
+        pidOverride: Int32? = nil,
+        connectOverride: HostPort? = nil,
+        echoOverride: HostPort? = nil,
+        httpPathOverride: String? = nil,
+        timeoutMsOverride: Int? = nil,
+        defaultTimeoutMs: Int = 5000
+    ) -> SOCKS5ProbeReport {
+        let snap = ctx.supervisor.snapshot(instance: inst)
+        let pid = pidOverride ?? snap.pid
+        let hc = inst.healthCheck
+        let useConfiguredHC = connectOverride == nil && echoOverride == nil && hc?.enabled == true
+        let connectTarget = connectOverride ?? (useConfiguredHC ? hc?.target : nil)
+        let httpPath = httpPathOverride ?? (useConfiguredHC ? hc?.httpPath : nil)
+        var effectiveTimeout = defaultTimeoutMs
+        if useConfiguredHC, let configuredMs = hc?.timeoutMs { effectiveTimeout = configuredMs }
+        if let overrideMs = timeoutMsOverride { effectiveTimeout = overrideMs }
+        let verifier = SOCKS5Verifier(ownershipChecker: ctx.inspector)
+        let opts = SOCKS5ProbeOptions(
+            timeoutMs: effectiveTimeout,
+            connectTarget: connectTarget,
+            echoTarget: echoOverride,
+            httpPath: httpPath
+        )
+        let report = verifier.probe(endpoint: inst.socksEndpoint, expectedPid: pid, options: opts)
+        if snap.observedState == .running || pidOverride != nil {
+            ctx.supervisor.recordProbeReport(report, for: inst.id)
+        }
+        return report
+    }
+
     static func applyConfigKey(cfg: inout PiplyConfig, key: String, value: String) throws {
         switch key {
         case "quitPolicy":

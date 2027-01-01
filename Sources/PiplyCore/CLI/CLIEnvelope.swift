@@ -153,13 +153,15 @@ public enum CLIArgParser {
     private static let valueTakingFlags: Set<String> = [
         "--config-dir", "--request-id", "--timeout", "--id", "--plugin", "--config-mode",
         "--name", "--config-file", "--var", "--arg", "--socks", "--metrics", "--control",
-        "--bind-policy", "--executable", "--connect-target", "--echo-target", "-n", "--lines",
-        "--instance", "--max-events"
+        "--bind-policy", "--executable", "--connect-target", "--http-path", "--echo-target",
+        "-n", "--lines", "--tail", "--instance", "--max-events",
+        "--health-target", "--health-http-path", "--health-interval", "--health-timeout", "--health-failures"
     ]
 
     private static let allowedBoolFlags: Set<String> = [
         "--json", "--quiet", "-q", "--version", "--help", "-h", "--skill",
-        "--all", "--raw", "--yes", "-f", "--follow", "--auto-start", "--headless-owner"
+        "--all", "--raw", "--yes", "-f", "--follow", "--auto-start", "--headless-owner",
+        "--wait-probe", "--disable-health-check"
     ]
 
     public static func parse(_ args: [String]) throws -> ParsedCLIArgs {

@@ -12,6 +12,15 @@ public struct InstanceRuntimeSnapshot: Sendable, Codable, Equatable {
     public let executableSHA256: String?
     public let owner: String?
     public let logSignal: LogSignalRule?
+    public let startedAtEpochSec: Double?
+    public let uptimeSec: Int?
+    public let restartCount: Int
+    public let health: InstanceHealthStatus
+    public let latencyMs: Double?
+    public let consecutiveFailures: Int
+    public let lastError: String?
+    public let binaryOutdated: Bool
+    public let diskExecutableSHA256: String?
 
     public init(
         instance: InstanceDefinition,
@@ -23,7 +32,16 @@ public struct InstanceRuntimeSnapshot: Sendable, Codable, Equatable {
         manifestSHA256: String? = nil,
         executableSHA256: String? = nil,
         owner: String? = nil,
-        logSignal: LogSignalRule? = nil
+        logSignal: LogSignalRule? = nil,
+        startedAtEpochSec: Double? = nil,
+        uptimeSec: Int? = nil,
+        restartCount: Int = 0,
+        health: InstanceHealthStatus = .unknown,
+        latencyMs: Double? = nil,
+        consecutiveFailures: Int = 0,
+        lastError: String? = nil,
+        binaryOutdated: Bool = false,
+        diskExecutableSHA256: String? = nil
     ) {
         self.instance = instance
         self.observedState = observedState
@@ -35,6 +53,15 @@ public struct InstanceRuntimeSnapshot: Sendable, Codable, Equatable {
         self.executableSHA256 = executableSHA256
         self.owner = owner
         self.logSignal = logSignal
+        self.startedAtEpochSec = startedAtEpochSec
+        self.uptimeSec = uptimeSec
+        self.restartCount = restartCount
+        self.health = health
+        self.latencyMs = latencyMs
+        self.consecutiveFailures = consecutiveFailures
+        self.lastError = lastError
+        self.binaryOutdated = binaryOutdated
+        self.diskExecutableSHA256 = diskExecutableSHA256
     }
 }
 
@@ -62,6 +89,8 @@ public final class InstanceSupervisor: @unchecked Sendable {
     var retryTimers: [String: DispatchWorkItem] = [:]
     var retryEpochs: [String: UInt64] = [:]
     var backoffInstances: Set<String> = []
+    var healthStates: [String: InstanceHealthState] = [:]
+    var restartCounts: [String: Int] = [:]
     var pendingStopRestorations: [String: (record: RuntimePidState, prevState: PidRecordState)] = [:]
     var shuttingDown = false
     var beforeSpawnHook: (@Sendable () -> Void)?
@@ -279,7 +308,11 @@ public final class InstanceSupervisor: @unchecked Sendable {
             expectedRowUid: rowUid,
             gracefulControlQuit: gracefulControlQuit
         )
-        return try startInternal(instanceId: instanceId, expectedRetryEpoch: nil, expectedRowUid: rowUid)
+        let started = try startInternal(instanceId: instanceId, expectedRetryEpoch: nil, expectedRowUid: rowUid)
+        incrementRestartCount(for: instanceId)
+        clearHealthState(for: instanceId)
+        notifyObserver()
+        return started
     }
 
     public func stopAndRemove(

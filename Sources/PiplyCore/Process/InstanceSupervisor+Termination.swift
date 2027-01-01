@@ -173,6 +173,9 @@ extension InstanceSupervisor {
         clearBackoffFlag(instanceId: instanceId)
         do {
             _ = try startInternal(instanceId: instanceId, expectedRetryEpoch: expectedEpoch)
+            incrementRestartCount(for: instanceId)
+            clearHealthState(for: instanceId)
+            notifyObserver()
         } catch let err as PiplyError {
             if isTransientRetryLaunchFailure(err) {
                 rescheduleAfterTransientRetryFailure(instanceId: instanceId, expectedEpoch: expectedEpoch)
@@ -384,27 +387,6 @@ extension InstanceSupervisor {
         redactorCache[key] = built
         stateLock.unlock()
         return built
-    }
-
-    func makeSnapshot(
-        instance: InstanceDefinition,
-        state: ObservedState,
-        record: RuntimePidState? = nil,
-        pid: Int32? = nil,
-        signal: LogSignalRule? = nil
-    ) -> InstanceRuntimeSnapshot {
-        InstanceRuntimeSnapshot(
-            instance: instance,
-            observedState: state,
-            recordState: record?.state,
-            pid: pid,
-            generation: record?.generation,
-            launchId: record?.launchId,
-            manifestSHA256: record?.manifestSHA256,
-            executableSHA256: record?.executableSHA256,
-            owner: record?.owner,
-            logSignal: signal
-        )
     }
 
     func cleanupIfMatches(_ record: RuntimePidState, bypassLease: Bool = false) {

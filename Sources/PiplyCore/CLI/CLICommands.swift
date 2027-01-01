@@ -85,6 +85,14 @@ public struct DiagnosticInstanceSnapshot: Sendable, Codable, Equatable {
     public let executableSHA256: String?
     public let owner: String?
     public let logSignal: LogSignalRule?
+    public let uptimeSec: Int?
+    public let restartCount: Int
+    public let health: InstanceHealthStatus
+    public let latencyMs: Double?
+    public let consecutiveFailures: Int
+    public let lastError: String?
+    public let binaryOutdated: Bool
+    public let healthCheck: HealthCheckConfig?
 
     public init(from snap: InstanceRuntimeSnapshot) {
         self.id = snap.instance.id
@@ -107,6 +115,14 @@ public struct DiagnosticInstanceSnapshot: Sendable, Codable, Equatable {
         self.executableSHA256 = snap.executableSHA256
         self.owner = snap.owner
         self.logSignal = snap.logSignal
+        self.uptimeSec = snap.uptimeSec
+        self.restartCount = snap.restartCount
+        self.health = snap.health
+        self.latencyMs = snap.latencyMs
+        self.consecutiveFailures = snap.consecutiveFailures
+        self.lastError = snap.lastError
+        self.binaryOutdated = snap.binaryOutdated
+        self.healthCheck = snap.instance.healthCheck
     }
 }
 
@@ -121,10 +137,31 @@ public struct BatchActionItem: Sendable, Codable {
     public let ok: Bool
     public let pid: Int32?
     public let error: String?
+    public let probe: SOCKS5ProbeReport?
+
+    public init(
+        instanceId: String,
+        ok: Bool,
+        pid: Int32?,
+        error: String?,
+        probe: SOCKS5ProbeReport? = nil
+    ) {
+        self.instanceId = instanceId
+        self.ok = ok
+        self.pid = pid
+        self.error = error
+        self.probe = probe
+    }
+}
+
+public struct RestartWithProbePayload: Sendable, Codable {
+    public let state: RuntimePidState
+    public let probe: SOCKS5ProbeReport
 }
 
 enum CLICommands {
     static func listInstances(ctx: CLIContext, parsed: ParsedCLIArgs) throws -> CLIExecutionResult {
+        let cmdName = parsed.positionals.isEmpty ? "ls" : parsed.positionals[0]
         var pluginsById: [String: LoadedPlugin] = [:]
         if let discovered = try? ctx.registry.discoverAll() {
             for plg in discovered { pluginsById[plg.manifest.id] = plg }
@@ -132,17 +169,20 @@ enum CLICommands {
         let instances = try ctx.instanceStore.list()
         let snapshots = instances.map { ctx.supervisor.snapshot(instance: $0, plugin: pluginsById[$0.pluginId]) }
         if parsed.jsonOutput {
-            return CLIFormatter.successJSON(command: "ls", data: snapshots.map(DiagnosticInstanceSnapshot.init))
+            return CLIFormatter.successJSON(command: cmdName, data: snapshots.map(DiagnosticInstanceSnapshot.init))
         }
         if snapshots.isEmpty {
             return CLIExecutionResult(exitCode: 0, stdout: "No instances configured.\n")
         }
         let lines = snapshots.map { snap -> String in
-            let pidStr = snap.pid != nil ? "\(snap.pid ?? 0)" : "-"
-            var badge = ""
-            if let sig = snap.logSignal { badge = " [\(sig.badge)]" }
-            return "\(snap.instance.id)\t\(snap.observedState.rawValue)\tpid=\(pidStr)"
-                + "\t\(snap.instance.socksEndpoint.displayString)\(badge)"
+            let pidStr = snap.pid.map(String.init) ?? "-"
+            var latStr = ""
+            if let ms = snap.latencyMs { latStr = " \(Int(ms.rounded()))ms" }
+            var flags = ""
+            if let sig = snap.logSignal { flags += " [\(sig.badge)]" }
+            if snap.binaryOutdated { flags += " [outdated]" }
+            return "\(snap.instance.id)\t\(snap.observedState.rawValue)\thealth=\(snap.health.rawValue)\(latStr)"
+                + "\tpid=\(pidStr)\t\(snap.instance.socksEndpoint.displayString)\(flags)"
         }
         return CLIExecutionResult(exitCode: 0, stdout: lines.joined(separator: "\n") + "\n")
     }
@@ -250,9 +290,17 @@ enum CLICommands {
     }
 
     static func restartInstance(ctx: CLIContext, parsed: ParsedCLIArgs) throws -> CLIExecutionResult {
+        try parsed.validateSingleOrAllTarget()
         let timeoutSec = try parsed.parsePositiveIntFlag("--timeout", min: 1, max: 120)
+        let waitProbe = parsed.hasFlag("--wait-probe")
+        if parsed.hasFlag("--all") {
+            return try restartAllInstances(ctx: ctx, timeoutSec: timeoutSec, waitProbe: waitProbe, parsed: parsed)
+        }
         let inst = try requireInstance(ctx: ctx, parsed: parsed, index: 1)
         let rec = try restartOne(ctx: ctx, inst: inst, timeoutSec: timeoutSec)
+        if waitProbe {
+            return formatSingleRestartWithProbe(ctx: ctx, inst: inst, rec: rec, parsed: parsed)
+        }
         if parsed.jsonOutput {
             return CLIFormatter.successJSON(command: "restart", data: rec)
         }
@@ -281,6 +329,7 @@ enum CLICommands {
         let metrics = try parsed.singleValue("--metrics").map { try HostPort.parse($0) }
         let control = try parsed.singleValue("--control").map { try LocalEndpoint.parse($0) }
         let bindPolicy = try parseBindPolicy(parsed.singleValue("--bind-policy"))
+        let healthCheck = try parseHealthCheck(existing: nil, parsed: parsed)
         let inst = InstanceDefinition(
             id: id,
             name: parsed.singleValue("--name") ?? id,
@@ -291,7 +340,8 @@ enum CLICommands {
             controlEndpoint: control,
             bindPolicy: bindPolicy,
             autoStart: parsed.hasFlag("--auto-start"),
-            executableOverride: parsed.singleValue("--executable")
+            executableOverride: parsed.singleValue("--executable"),
+            healthCheck: healthCheck
         )
         try ctx.instanceStore.create(inst)
         if parsed.jsonOutput {
@@ -306,13 +356,7 @@ enum CLICommands {
         }
         let id = parsed.positionals[1]
         let updated = try ctx.instanceStore.modify(id: id) { inst in
-            if let name = parsed.singleValue("--name") { inst.name = name }
-            if let socksRaw = parsed.singleValue("--socks") { inst.socksEndpoint = try HostPort.parse(socksRaw) }
-            if let mRaw = parsed.singleValue("--metrics") { inst.metricsEndpoint = try HostPort.parse(mRaw) }
-            if let cRaw = parsed.singleValue("--control") { inst.controlEndpoint = try LocalEndpoint.parse(cRaw) }
-            if let pol = parsed.singleValue("--bind-policy") { inst.bindPolicy = try parseBindPolicy(pol) }
-            if let exe = parsed.singleValue("--executable") { inst.executableOverride = exe }
-            if parsed.hasFlag("--auto-start") { inst.autoStart = true }
+            try applySetInstanceMutations(&inst, parsed: parsed)
         }
         if parsed.jsonOutput {
             return CLIFormatter.successJSON(command: "set", data: updated)
@@ -338,41 +382,37 @@ enum CLICommands {
 
     static func probeInstances(ctx: CLIContext, parsed: ParsedCLIArgs) throws -> CLIExecutionResult {
         try parsed.validateSingleOrAllTarget()
+        let cmdName = parsed.positionals.isEmpty ? "probe" : parsed.positionals[0]
         let targets: [InstanceDefinition] = parsed.hasFlag("--all")
             ? try ctx.instanceStore.list()
             : [try requireInstance(ctx: ctx, parsed: parsed, index: 1)]
         var connectTarget: HostPort?
-        if let rawConnect = parsed.singleValue("--connect-target") {
-            connectTarget = try HostPort.parse(rawConnect)
-        }
+        if let rawConnect = parsed.singleValue("--connect-target") { connectTarget = try HostPort.parse(rawConnect) }
         var echoTarget: HostPort?
-        if let rawEcho = parsed.singleValue("--echo-target") {
-            echoTarget = try HostPort.parse(rawEcho)
-        }
-        var effectiveTimeoutMs = 5000
-        if let cfgTimeout = try? ctx.configStore.load().probeTimeoutMs {
-            effectiveTimeoutMs = cfgTimeout
-        }
-        if let overrideSec = try parsed.parsePositiveIntFlag("--timeout", min: 1, max: 120) {
-            effectiveTimeoutMs = overrideSec * 1000
-        }
-        let verifier = SOCKS5Verifier(ownershipChecker: ctx.inspector)
+        if let rawEcho = parsed.singleValue("--echo-target") { echoTarget = try HostPort.parse(rawEcho) }
+        let httpPath = parsed.singleValue("--http-path")
+        var defaultTimeoutMs = 5000
+        if let cfgTimeout = try? ctx.configStore.load().probeTimeoutMs { defaultTimeoutMs = cfgTimeout }
+        var overrideTimeoutMs: Int?
+        if let sec = try parsed.parsePositiveIntFlag("--timeout", min: 1, max: 120) { overrideTimeoutMs = sec * 1000 }
         var reports: [String: SOCKS5ProbeReport] = [:]
         var allOK = true
         for inst in targets {
-            let pid = ctx.supervisor.snapshot(instance: inst).pid
-            let opts = SOCKS5ProbeOptions(
-                timeoutMs: effectiveTimeoutMs,
-                connectTarget: connectTarget,
-                echoTarget: echoTarget
+            let rep = probeSingleInstance(
+                ctx: ctx,
+                inst: inst,
+                connectOverride: connectTarget,
+                echoOverride: echoTarget,
+                httpPathOverride: httpPath,
+                timeoutMsOverride: overrideTimeoutMs,
+                defaultTimeoutMs: defaultTimeoutMs
             )
-            let rep = verifier.probe(endpoint: inst.socksEndpoint, expectedPid: pid, options: opts)
             reports[inst.id] = rep
             if !rep.isHealthy { allOK = false }
         }
         let code: Int32 = allOK ? 0 : 1
         if parsed.jsonOutput {
-            let env = CLIEnvelope(ok: allOK, command: "probe", data: reports)
+            let env = CLIEnvelope(ok: allOK, command: cmdName, data: reports)
             return CLIExecutionResult(exitCode: code, stdout: CLIFormatter.encodeJSON(env) + "\n")
         }
         let summary = reports.keys.sorted().map { id -> String in
@@ -385,7 +425,8 @@ enum CLICommands {
     static func readLogs(ctx: CLIContext, parsed: ParsedCLIArgs) throws -> CLIExecutionResult {
         let nLines = try parsed.parsePositiveIntFlag("-n", min: 1, max: 2000)
         let longLines = try parsed.parsePositiveIntFlag("--lines", min: 1, max: 2000)
-        let maxLines = nLines ?? longLines ?? 100
+        let tailLines = try parsed.parsePositiveIntFlag("--tail", min: 1, max: 2000)
+        let maxLines = tailLines ?? longLines ?? nLines ?? 100
         let inst = try requireInstance(ctx: ctx, parsed: parsed, index: 1)
         let plugin = try ctx.registry.loadPlugin(id: inst.pluginId)
         var redactPatterns: [String] = []

@@ -306,7 +306,10 @@ private struct MenuBarInstanceCard: View {
     @ViewBuilder
     private var metricsCluster: some View {
         HStack(spacing: 5) {
-            if let signal = snapshot.logSignal {
+            if isRunning && snapshot.health == .degraded {
+                compactBadge(text: "Degraded", tint: PiplyTheme.caution)
+                    .help(snapshot.lastError ?? "Application health check failed")
+            } else if let signal = snapshot.logSignal {
                 compactBadge(
                     text: signal.badge,
                     tint: signal.severity == .ok ? PiplyTheme.success : PiplyTheme.caution
@@ -314,7 +317,14 @@ private struct MenuBarInstanceCard: View {
             } else if !isRunning {
                 compactBadge(text: snapshot.observedState.rawValue.capitalized, tint: statusColor)
             }
-            if isRunning, let rtt = telemetry?.rttMs, rtt > 0 {
+            if isRunning && snapshot.binaryOutdated {
+                Button(action: onRestart) {
+                    compactBadge(text: "Update", tint: PiplyTheme.caution)
+                }
+                .buttonStyle(PressFeedback())
+                .help("Binary changed on disk — click to restart")
+            }
+            if isRunning, let rtt = displayLatencyMs, rtt > 0 {
                 Text("\(Int(rtt.rounded()))ms")
                     .font(.system(size: 10.5, design: .monospaced).monospacedDigit())
                     .foregroundStyle(PiplyTheme.detail)
@@ -323,13 +333,18 @@ private struct MenuBarInstanceCard: View {
             }
             if isRunning, let tel = telemetry, tel.hasActiveTraffic {
                 liveTrafficBadges(tel)
-            } else if let rep = probeReport, !isRunning || telemetry?.rttMs == nil {
+            } else if let rep = probeReport, !isRunning || displayLatencyMs == nil {
                 compactBadge(
                     text: rep.isHealthy ? "Probe OK" : "Probe Fail",
                     tint: rep.isHealthy ? PiplyTheme.success : PiplyTheme.danger
                 )
             }
         }
+    }
+
+    private var displayLatencyMs: Double? {
+        if let rtt = telemetry?.rttMs, rtt > 0 { return rtt }
+        return snapshot.latencyMs
     }
 
     private func compactBadge(text: String, tint: Color) -> some View {
@@ -450,10 +465,14 @@ private struct MenuBarInstanceCard: View {
 
     private var statusColor: Color {
         switch snapshot.observedState {
-        case .running: return PiplyTheme.success
-        case .starting, .stopping, .backoff: return PiplyTheme.caution
-        case .portConflict, .ambiguous: return PiplyTheme.danger
-        case .stopped: return PiplyTheme.muted
+        case .running:
+            return snapshot.health == .degraded ? PiplyTheme.caution : PiplyTheme.success
+        case .starting, .stopping:
+            return PiplyTheme.caution
+        case .backoff, .portConflict, .ambiguous:
+            return PiplyTheme.danger
+        case .stopped:
+            return snapshot.health == .dead ? PiplyTheme.danger : PiplyTheme.muted
         }
     }
 }

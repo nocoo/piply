@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import Network
 import PiplyCore
 
 @MainActor
@@ -11,6 +12,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var supervisor: InstanceSupervisor?
     private var ownerContext: CLIContext?
     private var controlServer: ControlSocketServer?
+    private var healthMonitor: HealthMonitor?
+    private var pathMonitor: NWPathMonitor?
+    private var lastNetworkSignature: String?
     private var viewModel: PiplyViewModel?
     private var menuBarController: MenuBarPanelController?
     private var workspaceController: WorkspaceWindowController?
@@ -20,12 +24,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        NSWorkspace.shared.notificationCenter.addObserver(
-            self,
-            selector: #selector(handleSystemPowerOff),
-            name: NSWorkspace.willPowerOffNotification,
-            object: nil
-        )
+        registerWorkspaceObservers()
         do {
             let resolved = try ConfigPaths.resolve()
             try resolved.ensureDirectories()
@@ -53,6 +52,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let server = try makeControlServer(paths: resolved, ownerContext: ctx, viewModel: vm)
             try server.start()
             self.controlServer = server
+
+            startHealthAndNetworkMonitors(supervisor: sup, ownerContext: ctx)
 
             let workspace = WorkspaceWindowController(viewModel: vm) { [weak vm] visible in
                 vm?.setWindowVisible(visible)
@@ -85,8 +86,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func registerWorkspaceObservers() {
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(
+            self,
+            selector: #selector(handleSystemPowerOff),
+            name: NSWorkspace.willPowerOffNotification,
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(handleSystemWake),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
+    }
+
     @objc private func handleSystemPowerOff(_ notification: Notification) {
         isSystemPowerOff = true
+    }
+
+    @objc private func handleSystemWake(_ notification: Notification) {
+        healthMonitor?.triggerImmediateSweep(delaySec: 3.0)
+    }
+
+    private func startHealthAndNetworkMonitors(supervisor sup: InstanceSupervisor, ownerContext ctx: CLIContext) {
+        let restartBlock: HealthMonitor.RestartRunner = { inst in
+            let plugin = try? ctx.registry.loadPlugin(id: inst.pluginId)
+            let timeout = plugin?.manifest.runtime.gracefulShutdown?.timeoutSec ?? 3
+            _ = try sup.restart(instanceId: inst.id, timeoutSec: timeout) { state in
+                Self.verifiedGracefulQuit(ctx: ctx, instance: inst, state: state)
+            }
+        }
+        let monitor = HealthMonitor(supervisor: sup, instanceStore: ctx.instanceStore, restartRunner: restartBlock)
+        monitor.start()
+        self.healthMonitor = monitor
+
+        let nwMonitor = NWPathMonitor()
+        nwMonitor.pathUpdateHandler = { [weak self, weak monitor] path in
+            let online = path.status == .satisfied
+            monitor?.setNetworkOnline(online)
+            let ifaceNames = path.availableInterfaces.map(\.name).sorted().joined(separator: ",")
+            let sig = "\(path.status)|\(ifaceNames)|\(path.isExpensive)|\(path.isConstrained)"
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let previous = self.lastNetworkSignature
+                self.lastNetworkSignature = sig
+                if previous != nil && previous != sig && online {
+                    self.healthMonitor?.triggerImmediateSweep(delaySec: 3.0)
+                }
+            }
+        }
+        nwMonitor.start(queue: DispatchQueue(label: "ai.hexly.piply.nwpath", qos: .utility))
+        self.pathMonitor = nwMonitor
     }
 
     private func makeControlServer(
@@ -193,6 +245,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func finishQuiescedShutdown(policy: QuitPolicy) {
+        healthMonitor?.stop()
+        pathMonitor?.cancel()
+        pathMonitor = nil
         let sup = supervisor
         let srv = controlServer
         let lock = ownerLock

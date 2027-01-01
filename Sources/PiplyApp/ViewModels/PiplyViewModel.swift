@@ -381,9 +381,18 @@ private extension PiplyViewModel {
     }
 
     func notifyMenuBarSummary() {
-        let hasConflict = snapshots.contains { $0.observedState == .portConflict || $0.observedState == .ambiguous }
-        let hasWarning = snapshots.contains { $0.logSignal?.severity == .warning }
-        onStatusSummaryChanged?(runningCount, hasConflict, hasWarning)
+        let hasCritical = snapshots.contains { snap in
+            snap.observedState == .portConflict
+                || snap.observedState == .ambiguous
+                || snap.observedState == .backoff
+                || snap.health == .dead
+        }
+        let hasWarning = snapshots.contains { snap in
+            snap.health == .degraded
+                || snap.binaryOutdated
+                || snap.logSignal?.severity == .warning
+        }
+        onStatusSummaryChanged?(runningCount, hasCritical, hasWarning)
     }
 
     nonisolated static func collectStaticState(

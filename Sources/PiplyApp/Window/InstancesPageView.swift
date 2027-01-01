@@ -243,8 +243,19 @@ private extension InstancesPageView {
                 Text(snap.instance.name).font(.system(size: 21, weight: .bold))
                 PiplyStatusPill(
                     text: snap.observedState.rawValue.capitalized,
-                    tint: isRunning ? PiplyTheme.success : PiplyTheme.detail
+                    tint: isRunning
+                        ? (snap.health == .degraded ? PiplyTheme.caution : PiplyTheme.success)
+                        : (snap.health == .dead ? PiplyTheme.danger : PiplyTheme.detail)
                 )
+                if isRunning && snap.health == .degraded {
+                    PiplyStatusPill(text: "Degraded", tint: PiplyTheme.caution)
+                }
+                if isRunning && snap.binaryOutdated {
+                    Button { viewModel.restartInstance(snap.instance.id) } label: {
+                        PiplyStatusPill(text: "Binary Updated · Restart", tint: PiplyTheme.caution)
+                    }
+                    .buttonStyle(PressFeedback())
+                }
                 if let sig = snap.logSignal {
                     PiplyStatusPill(
                         text: sig.badge,

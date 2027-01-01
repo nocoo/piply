@@ -155,6 +155,56 @@ public enum ConfigSource: Sendable, Codable, Equatable {
     }
 }
 
+public struct HealthCheckConfig: Sendable, Codable, Equatable {
+    public var enabled: Bool
+    public var target: HostPort
+    public var httpPath: String?
+    public var intervalSec: Int
+    public var timeoutMs: Int
+    public var failureThreshold: Int
+
+    public init(
+        enabled: Bool = true,
+        target: HostPort,
+        httpPath: String? = nil,
+        intervalSec: Int = 60,
+        timeoutMs: Int = 5000,
+        failureThreshold: Int = 3
+    ) {
+        self.enabled = enabled
+        self.target = target
+        self.httpPath = httpPath
+        self.intervalSec = intervalSec
+        self.timeoutMs = timeoutMs
+        self.failureThreshold = failureThreshold
+    }
+
+    public func validate() throws {
+        try target.validate()
+        if let path = httpPath {
+            guard path.hasPrefix("/"),
+                  !path.contains("\r"),
+                  !path.contains("\n"),
+                  !path.contains(" "),
+                  !path.contains("\0") else {
+                throw PiplyError(
+                    code: .invalidArgs,
+                    message: "Health check HTTP path '\(path)' must start with '/' and contain no whitespace."
+                )
+            }
+        }
+        guard (5...3600).contains(intervalSec) else {
+            throw PiplyError(code: .invalidArgs, message: "Health check intervalSec must be in 5...3600.")
+        }
+        guard (500...60_000).contains(timeoutMs) else {
+            throw PiplyError(code: .invalidArgs, message: "Health check timeoutMs must be in 500...60000.")
+        }
+        guard (1...20).contains(failureThreshold) else {
+            throw PiplyError(code: .invalidArgs, message: "Health check failureThreshold must be in 1...20.")
+        }
+    }
+}
+
 public struct InstanceDefinition: Sendable, Codable, Equatable, Identifiable {
     public var id: String
     public var rowUid: String?
@@ -169,6 +219,7 @@ public struct InstanceDefinition: Sendable, Codable, Equatable, Identifiable {
     public var autoStart: Bool
     public var desiredState: DesiredState
     public var executableOverride: String?
+    public var healthCheck: HealthCheckConfig?
 
     public init(
         id: String,
@@ -183,7 +234,8 @@ public struct InstanceDefinition: Sendable, Codable, Equatable, Identifiable {
         desiredState: DesiredState = .stopped,
         executableOverride: String? = nil,
         rowUid: String? = nil,
-        rowVersion: Int? = nil
+        rowVersion: Int? = nil,
+        healthCheck: HealthCheckConfig? = nil
     ) {
         self.id = id
         self.rowUid = rowUid
@@ -198,6 +250,7 @@ public struct InstanceDefinition: Sendable, Codable, Equatable, Identifiable {
         self.autoStart = autoStart
         self.desiredState = desiredState
         self.executableOverride = executableOverride
+        self.healthCheck = healthCheck
     }
 
     public mutating func stampRowIdentity(preserving existing: InstanceDefinition?) {
@@ -250,6 +303,9 @@ public struct InstanceDefinition: Sendable, Codable, Equatable, Identifiable {
         }
         if let controlEndpoint {
             try controlEndpoint.validate()
+        }
+        if let healthCheck {
+            try healthCheck.validate()
         }
         if case let .externalConfig(ext) = configSource {
             guard ext.path.hasPrefix("/"), !ext.path.contains("\0") else {

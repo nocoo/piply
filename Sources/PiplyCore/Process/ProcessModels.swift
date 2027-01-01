@@ -90,6 +90,44 @@ public enum ProcessLivenessObservation: Sendable, Equatable {
     case unknown
 }
 
+public enum InstanceHealthStatus: String, Sendable, Codable, Equatable {
+    case healthy
+    case degraded
+    case dead
+    case unknown
+}
+
+public struct InstanceHealthState: Sendable, Codable, Equatable {
+    public var status: InstanceHealthStatus
+    public var latencyMs: Double?
+    public var consecutiveFailures: Int
+    public var lastCheckAtEpochSec: Double?
+    public var lastSuccessAtEpochSec: Double?
+    public var lastError: String?
+    public var healRestartCount: Int
+    public var nextHealAllowedAtEpochSec: Double?
+
+    public init(
+        status: InstanceHealthStatus = .unknown,
+        latencyMs: Double? = nil,
+        consecutiveFailures: Int = 0,
+        lastCheckAtEpochSec: Double? = nil,
+        lastSuccessAtEpochSec: Double? = nil,
+        lastError: String? = nil,
+        healRestartCount: Int = 0,
+        nextHealAllowedAtEpochSec: Double? = nil
+    ) {
+        self.status = status
+        self.latencyMs = latencyMs
+        self.consecutiveFailures = consecutiveFailures
+        self.lastCheckAtEpochSec = lastCheckAtEpochSec
+        self.lastSuccessAtEpochSec = lastSuccessAtEpochSec
+        self.lastError = lastError
+        self.healRestartCount = healRestartCount
+        self.nextHealAllowedAtEpochSec = nextHealAllowedAtEpochSec
+    }
+}
+
 public enum PidRecordState: String, Sendable, Codable, Equatable {
     case starting
     case pendingExec

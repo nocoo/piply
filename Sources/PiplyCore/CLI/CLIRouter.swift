@@ -82,8 +82,9 @@ private extension CLIRouter {
       piply <command> [options] [--json] [--config-dir <path>]
 
     Commands:
-      ls | inspect <id> [--raw] | start <id|--all> | stop <id|--all> | restart <id>
-      add | set <id> | rm <id> --yes | probe <id|--all> | logs <id> [-n 100] [-f]
+      status | ls | inspect <id> [--raw] | start <id|--all> | stop <id|--all>
+      restart <id|--all> [--wait-probe] | check <id|--all> | probe <id|--all>
+      add | set <id> | rm <id> --yes | logs <id> [--tail 50 | -n 100] [-f]
       exits <id> | switch <id> <exit> [--yes] | flows <id> | cut-flows <id> --name <pat> --yes
       probe-targets <id> | plugin list|show|validate|trust|doctor | config show|get|set|path
       doctor | request-status <id> | --version | --skill | --help
@@ -161,7 +162,13 @@ private extension CLIRouter {
             explicitRequestId: parsed.requestId != nil
         )
         do {
-            let resp = try ControlSocketClient().send(request: req, socketURL: paths.socketURL, timeoutSec: 15.0)
+            let longOp = command == "restart" || command == "probe" || command == "check"
+            let rpcTimeoutSec: Double = longOp ? 45.0 : 15.0
+            let resp = try ControlSocketClient().send(
+                request: req,
+                socketURL: paths.socketURL,
+                timeoutSec: rpcTimeoutSec
+            )
             if resp.status == .pending {
                 let err = PiplyError(
                     code: .indeterminate,
@@ -223,6 +230,7 @@ private extension CLIRouter {
 
     static let commandTable: [String: CommandHandler] = [
         "ls": CLICommands.listInstances,
+        "status": CLICommands.listInstances,
         "inspect": CLICommands.inspectInstance,
         "start": CLICommands.startInstances,
         "stop": CLICommands.stopInstances,
@@ -231,6 +239,7 @@ private extension CLIRouter {
         "set": CLICommands.setInstance,
         "rm": CLICommands.removeInstance,
         "probe": CLICommands.probeInstances,
+        "check": CLICommands.probeInstances,
         "logs": CLICommands.readLogs,
         "exits": CLICapabilityCommands.listExits,
         "switch": CLICapabilityCommands.switchExit,
@@ -252,34 +261,50 @@ private extension CLIRouter {
 
     static let commandGrammars: [String: CommandGrammar] = [
         "ls": CommandGrammar(valueFlags: [], boolFlags: [], minPos: 1, maxPos: 1),
+        "status": CommandGrammar(valueFlags: [], boolFlags: [], minPos: 1, maxPos: 1),
         "inspect": CommandGrammar(valueFlags: [], boolFlags: ["--raw"], minPos: 2, maxPos: 2),
         "start": CommandGrammar(valueFlags: [], boolFlags: ["--all"], minPos: 1, maxPos: 2),
         "stop": CommandGrammar(valueFlags: ["--timeout"], boolFlags: ["--all"], minPos: 1, maxPos: 2),
-        "restart": CommandGrammar(valueFlags: ["--timeout"], boolFlags: [], minPos: 2, maxPos: 2),
+        "restart": CommandGrammar(
+            valueFlags: ["--timeout"],
+            boolFlags: ["--all", "--wait-probe"],
+            minPos: 1,
+            maxPos: 2
+        ),
         "add": CommandGrammar(
             valueFlags: [
                 "--id", "--plugin", "--config-mode", "--name", "--config-file",
-                "--var", "--arg", "--socks", "--metrics", "--control", "--bind-policy", "--executable"
+                "--var", "--arg", "--socks", "--metrics", "--control", "--bind-policy", "--executable",
+                "--health-target", "--health-http-path", "--health-interval", "--health-timeout", "--health-failures"
             ],
             boolFlags: ["--auto-start"],
             minPos: 1,
             maxPos: 1
         ),
         "set": CommandGrammar(
-            valueFlags: ["--name", "--socks", "--metrics", "--control", "--bind-policy", "--executable"],
-            boolFlags: ["--auto-start"],
+            valueFlags: [
+                "--name", "--socks", "--metrics", "--control", "--bind-policy", "--executable",
+                "--health-target", "--health-http-path", "--health-interval", "--health-timeout", "--health-failures"
+            ],
+            boolFlags: ["--auto-start", "--disable-health-check"],
             minPos: 2,
             maxPos: 2
         ),
         "rm": CommandGrammar(valueFlags: [], boolFlags: ["--yes"], minPos: 2, maxPos: 2),
         "probe": CommandGrammar(
-            valueFlags: ["--timeout", "--connect-target", "--echo-target"],
+            valueFlags: ["--timeout", "--connect-target", "--http-path", "--echo-target"],
+            boolFlags: ["--all"],
+            minPos: 1,
+            maxPos: 2
+        ),
+        "check": CommandGrammar(
+            valueFlags: ["--timeout", "--connect-target", "--http-path", "--echo-target"],
             boolFlags: ["--all"],
             minPos: 1,
             maxPos: 2
         ),
         "logs": CommandGrammar(
-            valueFlags: ["-n", "--lines", "--max-events", "--timeout"],
+            valueFlags: ["-n", "--lines", "--tail", "--max-events", "--timeout"],
             boolFlags: ["-f", "--follow"],
             minPos: 2,
             maxPos: 2

@@ -21,6 +21,12 @@ struct InstanceEditorSheet: View {
     @State private var bindPolicy: BindPolicy
     @State private var autoStart: Bool
     @State private var executableOverride: String
+    @State private var healthEnabled: Bool
+    @State private var healthTarget: String
+    @State private var healthHttpPath: String
+    @State private var healthIntervalSec: String
+    @State private var healthTimeoutMs: String
+    @State private var healthFailureThreshold: String
     @State private var validationError: String?
     @State private var saving = false
 
@@ -71,6 +77,13 @@ struct InstanceEditorSheet: View {
         _bindPolicy = State(initialValue: existing?.bindPolicy ?? .loopbackOnly)
         _autoStart = State(initialValue: existing?.autoStart ?? false)
         _executableOverride = State(initialValue: existing?.executableOverride ?? "")
+        let hc = existing?.healthCheck
+        _healthEnabled = State(initialValue: hc?.enabled ?? false)
+        _healthTarget = State(initialValue: hc?.target.displayString ?? "")
+        _healthHttpPath = State(initialValue: hc?.httpPath ?? "")
+        _healthIntervalSec = State(initialValue: "\(hc?.intervalSec ?? 60)")
+        _healthTimeoutMs = State(initialValue: "\(hc?.timeoutMs ?? 5000)")
+        _healthFailureThreshold = State(initialValue: "\(hc?.failureThreshold ?? 3)")
     }
 
     private var selectedPlugin: LoadedPlugin? {
@@ -231,7 +244,39 @@ struct InstanceEditorSheet: View {
             }
             .padding(16)
             .preferenceSurface(cornerRadius: 16)
+
+            healthCheckSection
         }
+    }
+
+    private var healthCheckSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Toggle("Enable application-layer health check & self-healing", isOn: $healthEnabled)
+                .toggleStyle(PiplyToggleStyle(showsLabel: true, compact: true))
+            if healthEnabled {
+                HStack(spacing: 12) {
+                    labeledField("Probe Target (host:port)") {
+                        TextField("connectivitycheck.gstatic.com:80", text: $healthTarget).piplyField()
+                    }
+                    labeledField("HTTP Path (Optional)") {
+                        TextField("/generate_204", text: $healthHttpPath).piplyField()
+                    }
+                }
+                HStack(spacing: 12) {
+                    labeledField("Interval (sec)") {
+                        TextField("60", text: $healthIntervalSec).piplyField()
+                    }
+                    labeledField("Timeout (ms)") {
+                        TextField("5000", text: $healthTimeoutMs).piplyField()
+                    }
+                    labeledField("Failures") {
+                        TextField("3", text: $healthFailureThreshold).piplyField()
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .preferenceSurface(cornerRadius: 16)
     }
 
     @ViewBuilder
@@ -320,6 +365,7 @@ private extension InstanceEditorSheet {
         let exe = executableOverride.trimmingCharacters(in: .whitespaces)
         let cleanId = id.trimmingCharacters(in: .whitespaces)
         let cleanName = name.trimmingCharacters(in: .whitespaces)
+        let healthCheck = try buildValidatedHealthCheck()
         let def = InstanceDefinition(
             id: cleanId,
             name: cleanName.isEmpty ? cleanId : cleanName,
@@ -331,10 +377,32 @@ private extension InstanceEditorSheet {
             bindPolicy: bindPolicy,
             autoStart: autoStart,
             desiredState: existing?.desiredState ?? .stopped,
-            executableOverride: exe.isEmpty ? nil : exe
+            executableOverride: exe.isEmpty ? nil : exe,
+            healthCheck: healthCheck
         )
         try def.validate()
         return def
+    }
+
+    private func buildValidatedHealthCheck() throws -> HealthCheckConfig? {
+        guard healthEnabled else { return nil }
+        let target = try HostPort.parse(healthTarget)
+        let rawPath = healthHttpPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let interval = Int(healthIntervalSec.trimmingCharacters(in: .whitespaces)),
+              let timeout = Int(healthTimeoutMs.trimmingCharacters(in: .whitespaces)),
+              let failures = Int(healthFailureThreshold.trimmingCharacters(in: .whitespaces)) else {
+            throw PiplyError(code: .invalidArgs, message: "Health check numeric fields must be valid integers.")
+        }
+        let cfg = HealthCheckConfig(
+            enabled: true,
+            target: target,
+            httpPath: rawPath.isEmpty ? nil : rawPath,
+            intervalSec: interval,
+            timeoutMs: timeout,
+            failureThreshold: failures
+        )
+        try cfg.validate()
+        return cfg
     }
 
     private func buildValidatedConfigSource() throws -> ConfigSource {

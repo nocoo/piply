@@ -67,17 +67,20 @@ public struct SOCKS5ProbeOptions: Sendable, Equatable {
     public let credentials: SOCKS5Credentials?
     public let connectTarget: HostPort?
     public let echoTarget: HostPort?
+    public let httpPath: String?
 
     public init(
         timeoutMs: Int = 3000,
         credentials: SOCKS5Credentials? = nil,
         connectTarget: HostPort? = nil,
-        echoTarget: HostPort? = nil
+        echoTarget: HostPort? = nil,
+        httpPath: String? = nil
     ) {
         self.timeoutMs = timeoutMs
         self.credentials = credentials
         self.connectTarget = connectTarget
         self.echoTarget = echoTarget
+        self.httpPath = httpPath
     }
 }
 
@@ -98,6 +101,30 @@ public struct SOCKS5ProbeReport: Sendable, Codable, Equatable {
             && connect.status != .failed
             && roundTrip.status != .failed
         return baseOK
+    }
+
+    public var primaryLatencyMs: Double? {
+        if roundTrip.status == .ok, let ms = roundTrip.latencyMs { return ms }
+        if connect.status == .ok, let ms = connect.latencyMs { return ms }
+        if greeting.status == .ok || greeting.status == .authRequired, let ms = greeting.latencyMs { return ms }
+        return nil
+    }
+
+    public var failureSummary: String? {
+        let stages: [(String, SOCKS5StageResult)] = [
+            ("ownership", listenerOwnership),
+            ("greeting", greeting),
+            ("auth", subnegotiation),
+            ("connect", connect),
+            ("roundTrip", roundTrip)
+        ]
+        for (name, stage) in stages where stage.status == .failed {
+            if let detail = stage.detail, !detail.isEmpty {
+                return "\(name): \(detail)"
+            }
+            return "\(name): failed"
+        }
+        return nil
     }
 }
 

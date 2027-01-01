@@ -12,20 +12,37 @@ struct InstanceSelectorCard: View {
 
     private var isRunning: Bool { snapshot.observedState == .running }
 
+    private var dotColor: Color {
+        switch snapshot.observedState {
+        case .running:
+            return snapshot.health == .degraded ? PiplyTheme.caution : PiplyTheme.success
+        case .starting, .stopping:
+            return PiplyTheme.caution
+        case .backoff, .portConflict, .ambiguous:
+            return PiplyTheme.danger
+        case .stopped:
+            return snapshot.health == .dead ? PiplyTheme.danger : PiplyTheme.muted
+        }
+    }
+
     var body: some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 8) {
                     Circle()
-                        .fill(isRunning ? PiplyTheme.success : PiplyTheme.muted)
+                        .fill(dotColor)
                         .frame(width: 8, height: 8)
-                        .shadow(color: isRunning ? PiplyTheme.success.opacity(0.55) : .clear, radius: 3, y: 1)
+                        .shadow(color: isRunning ? dotColor.opacity(0.55) : .clear, radius: 3, y: 1)
                     Text(snapshot.instance.name)
                         .font(.system(size: 13.5, weight: selected ? .semibold : .medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
                     Spacer(minLength: 4)
-                    if let rtt = telemetry?.rttMs, rtt > 0 {
+                    if snapshot.binaryOutdated {
+                        Text("Update")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(PiplyTheme.caution)
+                    } else if let rtt = telemetry?.rttMs ?? snapshot.latencyMs, rtt > 0 {
                         Text("\(Int(rtt.rounded()))ms")
                             .font(PiplyTheme.micro.monospacedDigit())
                             .foregroundStyle(PiplyTheme.accent)
@@ -107,9 +124,13 @@ struct InstanceHealthGroup: View {
                 }
                 Divider()
             }
+            if let hc = snapshot.instance.healthCheck, hc.enabled {
+                healthCheckStatusRow(hc)
+                Divider()
+            }
             PreferenceRow(
                 title: "5-Stage SOCKS5 Probe",
-                detail: "Verifies listener ownership, greeting, auth negotiation, connect, and echo",
+                detail: "Verifies listener ownership, greeting, auth negotiation, connect, and round-trip",
                 symbol: "antenna.radiowaves.left.and.right"
             ) {
                 Button("Run Probe", action: onProbe)
@@ -127,6 +148,23 @@ struct InstanceHealthGroup: View {
                 }
                 .padding(.vertical, 12)
             }
+        }
+    }
+
+    private func healthCheckStatusRow(_ hc: HealthCheckConfig) -> some View {
+        let endpoint = hc.httpPath.map { "\(hc.target.displayString)\($0)" } ?? hc.target.displayString
+        let latencyPart = snapshot.latencyMs.map { " · \(Int($0.rounded())) ms" } ?? ""
+        let errPart = snapshot.lastError.map { " · \($0)" } ?? ""
+        let stats = "threshold \(hc.failureThreshold), restarts \(snapshot.restartCount)"
+        let detail = "\(endpoint) every \(hc.intervalSec)s (\(stats))\(latencyPart)\(errPart)"
+        let tint: Color = switch snapshot.health {
+        case .healthy: PiplyTheme.success
+        case .degraded: PiplyTheme.caution
+        case .dead: PiplyTheme.danger
+        case .unknown: PiplyTheme.detail
+        }
+        return PreferenceRow(title: "Application Health Check", detail: detail, symbol: "heart.text.square") {
+            PiplyStatusPill(text: snapshot.health.rawValue.capitalized, tint: tint)
         }
     }
 

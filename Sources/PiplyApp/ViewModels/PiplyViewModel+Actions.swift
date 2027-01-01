@@ -276,7 +276,14 @@ extension PiplyViewModel {
     func probeInstance(_ id: String) {
         guard let snap = snapshots.first(where: { $0.instance.id == id }) else { return }
         let verifier = self.verifier
-        let opts = SOCKS5ProbeOptions(timeoutMs: config.probeTimeoutMs)
+        let sup = self.supervisor
+        let hc = snap.instance.healthCheck
+        let useHC = hc?.enabled == true
+        let opts = SOCKS5ProbeOptions(
+            timeoutMs: useHC ? (hc?.timeoutMs ?? config.probeTimeoutMs) : config.probeTimeoutMs,
+            connectTarget: useHC ? hc?.target : nil,
+            httpPath: useHC ? hc?.httpPath : nil
+        )
         let epoch = visibilityEpoch
         let gate = workerGate
         let queue = telemetryQueue
@@ -291,11 +298,15 @@ extension PiplyViewModel {
                         cont.resume(returning: nil)
                         return
                     }
-                    cont.resume(returning: verifier.probe(
+                    let result = verifier.probe(
                         endpoint: snap.instance.socksEndpoint,
                         expectedPid: snap.pid,
                         options: opts
-                    ))
+                    )
+                    if snap.observedState == .running {
+                        sup.recordProbeReport(result, for: id)
+                    }
+                    cont.resume(returning: result)
                 }
             }
             guard !Task.isCancelled, let report else { return }

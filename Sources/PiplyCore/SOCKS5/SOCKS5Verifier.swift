@@ -140,8 +140,11 @@ public struct SOCKS5Verifier: Sendable {
         let roundTripStage: SOCKS5StageResult
         if connectStage.status == .ok, ctx.options.echoTarget != nil {
             roundTripStage = runEchoNonce(fd: ctx.fd, deadline: ctx.deadline)
+        } else if connectStage.status == .ok, let httpPath = ctx.options.httpPath {
+            roundTripStage = runHTTPProbe(fd: ctx.fd, target: target, path: httpPath, deadline: ctx.deadline)
         } else {
-            roundTripStage = .skipped(ctx.options.echoTarget == nil ? "no echo target" : "connect failed")
+            let reason = connectStage.status == .ok ? "no round-trip probe" : "connect failed"
+            roundTripStage = .skipped(reason)
         }
 
         return SOCKS5ProbeReport(
@@ -212,6 +215,45 @@ public struct SOCKS5Verifier: Sendable {
             let domainLen = Int(lenByte[lenByte.startIndex])
             let rest = try SocketIO.readExact(fd: fd, count: domainLen + 2, deadline: deadline)
             return lenByte + rest
+        }
+    }
+
+    private func runHTTPProbe(fd: Int32, target: HostPort, path: String, deadline: Date) -> SOCKS5StageResult {
+        let start = Date()
+        let hostHeader = target.port == 80 ? target.host : target.displayString
+        let req = "GET \(path) HTTP/1.1\r\nHost: \(hostHeader)\r\nUser-Agent: Piply/1\r\nConnection: close\r\n\r\n"
+        do {
+            try SocketIO.writeAll(fd: fd, data: Data(req.utf8), deadline: deadline)
+            var response = Data()
+            while response.count < 512 {
+                let chunk = try SocketIO.readAvailable(fd: fd, maxBytes: 512 - response.count, deadline: deadline)
+                if chunk.isEmpty { break }
+                response.append(chunk)
+                if response.range(of: Data("\r\n".utf8)) != nil { break }
+            }
+            guard let statusLine = String(bytes: response, encoding: .utf8)?
+                .components(separatedBy: "\r\n").first,
+                  statusLine.hasPrefix("HTTP/1.") else {
+                return SOCKS5StageResult(
+                    status: .failed,
+                    latencyMs: elapsedMs(start),
+                    detail: "invalid HTTP status line"
+                )
+            }
+            let parts = statusLine.split(separator: " ", maxSplits: 2)
+            guard parts.count >= 2, let code = Int(parts[1]) else {
+                return SOCKS5StageResult(
+                    status: .failed,
+                    latencyMs: elapsedMs(start),
+                    detail: "malformed HTTP status"
+                )
+            }
+            if (200...399).contains(code) {
+                return SOCKS5StageResult(status: .ok, latencyMs: elapsedMs(start), detail: "HTTP \(code)")
+            }
+            return SOCKS5StageResult(status: .failed, latencyMs: elapsedMs(start), detail: "HTTP \(code)")
+        } catch {
+            return SOCKS5StageResult(status: .failed, latencyMs: elapsedMs(start), detail: "\(error)")
         }
     }
 
