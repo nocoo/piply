@@ -66,7 +66,7 @@ final class LoginItemService {
     static func installedCLISymlinkState() -> CLISymlinkState {
         if isTestMode { return .isolatedInTestMode }
         return EnvironmentDiagnosticsSnapshot.inspectCLISymlink(
-            directories: ["/opt/homebrew/bin", "/usr/local/bin"],
+            directories: EnvironmentDiagnosticsSnapshot.defaultCLISymlinkDirectories,
             expectedDestination: EnvironmentDiagnosticsSnapshot.defaultExpectedCLIPath()
         )
     }
@@ -78,7 +78,7 @@ final class LoginItemService {
         if directories == nil && isTestMode {
             return .failure(PiplyError(code: .runtimeError, message: "Global CLI symlink is disabled in test mode."))
         }
-        let targetDirs = directories ?? ["/opt/homebrew/bin", "/usr/local/bin"]
+        let targetDirs = directories ?? EnvironmentDiagnosticsSnapshot.defaultCLISymlinkDirectories
         let embeddedCLI = expectedDestination ?? EnvironmentDiagnosticsSnapshot.defaultExpectedCLIPath()
         guard FileManager.default.isExecutableFile(atPath: embeddedCLI) else {
             return .failure(PiplyError(code: .notFound, message: "Bundled piply CLI not found at '\(embeddedCLI)'."))

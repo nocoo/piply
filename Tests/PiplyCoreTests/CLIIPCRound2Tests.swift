@@ -364,6 +364,9 @@ final class CLIIPCRound2Tests: XCTestCase {
 private extension CLIIPCRound2Tests {
     func assertAllSymlinkConflictVariants(binDir: URL, linkPath: String, appBin: URL) throws {
         try FileManager.default.removeItem(atPath: linkPath)
+        XCTAssertTrue(
+            EnvironmentDiagnosticsSnapshot.defaultCLISymlinkDirectories.contains { $0.hasSuffix("/.local/bin") }
+        )
         let missing = EnvironmentDiagnosticsSnapshot.inspectCLISymlink(
             directories: [binDir.path],
             expectedDestination: appBin.path

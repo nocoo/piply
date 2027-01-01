@@ -113,7 +113,7 @@ public struct EnvironmentDiagnosticsSnapshot: Sendable, Codable, Equatable {
         } else {
             let expected = expectedCLIPath ?? defaultExpectedCLIPath()
             linkObs = inspectCLISymlink(
-                directories: ["/opt/homebrew/bin", "/usr/local/bin"],
+                directories: Self.defaultCLISymlinkDirectories,
                 expectedDestination: expected
             )
         }
@@ -127,6 +127,14 @@ public struct EnvironmentDiagnosticsSnapshot: Sendable, Codable, Equatable {
             onlineOwnerReachable: online,
             cliSymlinkStatus: linkObs.statusCode
         )
+    }
+
+    public static var defaultCLISymlinkDirectories: [String] {
+        [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".local/bin").path
+        ]
     }
 
     /// Resolves the companion `Contents/MacOS/piply` path for custom `.app` install locations (R3-P3-01).
