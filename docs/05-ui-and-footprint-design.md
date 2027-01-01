@@ -15,7 +15,7 @@
 - **确定性资源释放**：
   - **冷启动零 SwiftUI**：开机自启拉起自启实例后，只要用户未点击菜单栏图标，不实例化任何 SwiftUI 视图树或主窗口；
   - **关闭即销毁**：面板 `dismiss()` 与工作台 `windowWillClose` 均立即取消全部刷新 Task、监听、Timer、`LocalHTTPTransport` 活动请求与日志 tail，并执行 **`contentViewController = nil`**；
-  - **Zero-Polling Idle**：面板与窗口均关闭时定时探活数为 **0**，状态变更完全由内核 `kqueue`（`DispatchSourceProcess`）事件驱动。
+  - **Zero-Polling Idle**：面板与窗口均关闭时 UI 轮询数为 **0**；状态变更由内核 `kqueue`（`DispatchSourceProcess`）驱动；若实例显式启用 `healthCheck`，仅由低开销 `HealthMonitor` 按配置周期执行纯 POSIX 探活（断网自动暂停）。
 
 ---
 
@@ -32,13 +32,14 @@
 
 ## 3. 交互结构（纯本地/局域网 SOCKS5 语义）
 
-### 3.1 菜单栏悬浮面板（宽 `396 pt`，日常高频交互）
+### 3.1 菜单栏悬浮面板（宽 `416 pt`，日常高频交互）
 
-- **顶栏**：矢量 Logo + `Piply` + 活跃运行摘要（如 `3 running`）+ `[+ 新增]` `[↻ 刷新]` `[⚙ 工作台]`；
+- **状态三色语义**：菜单栏图标与卡片状态点统一区分 **绿**（进程运行且健康）/ **黄**（进程运行但探活失败降级 `Degraded` 或磁盘二进制待更新 `Update`）/ **红**（进程异常退出、退避或端口冲突）；
+- **顶栏**：矢量 Logo + `Piply` + 活跃运行摘要（如 `All 3 running`）+ `[+ 新增]` `[↻ 刷新]` `[⚙ 工作台]`；
 - **实例卡片列表**：
-  - 第一行：状态灯 + 实例名 + 插件标签 + 本地端点药丸（如 `127.0.0.1:10808`，点击即复制 `socks5://127.0.0.1:10808` 并提供瞬时反馈，永不包含凭据）+ `PiplyToggleStyle` 一键启停；
-  - 第二行（仅打开面板时按需执行 `passiveRead` 刷新，关闭立即取消）：日志模式徽章（如 `Streams` / `Packet Mode`）+ 实时延迟/丢包（或 SOCKS5 握手耗时）+ 若插件声明且通过身份证明的 `exits.select` 可用则内联紧凑出口下拉选择器 + `[测试 SOCKS5]` `[日志]` `[重启]`；
-- **底栏**：`全部启/停` + 版本徽章 + `退出 ⏻`。
+  - 第一行：三色状态灯 + 实例名 + 远端白名单端点（若有）+ `PiplyToggleStyle` 一键启停；
+  - 第二行（单行防折行）：模式/降级徽章（`Streams` / `Degraded`）+ 磁盘变更提示（`Update`，点击直接重启）+ RTT/探活延迟 + 活跃流量门控的实时速度与丢包率 + 紧凑文字操作区（`Copy` / `Logs` / `⋯` 菜单含 `Probe SOCKS5`、`Restart Instance`、`Switch Exit`）；
+- **底栏**：`Preferences` + 版本徽章 + `Quit ⏻`。
 
 ### 3.2 按需管理工作台（`⌘1–⌘4`）
 

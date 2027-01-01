@@ -100,10 +100,26 @@
 | **2. `greeting`** | RFC 1928 `VER=5` 协商、校验服务端返回方法与 `0xFF` 拒绝、记录耗时 | 返回 `0x02` 时独立标为 `authRequired`（不误报宕机） |
 | **3. `auth`** | 如启用 RFC 1929 账密验证，校验版本 `0x01`、长度边界与状态字节 | 测试仅使用隔离合成凭据，严禁硬编码或回显真实密码 |
 | **4. `connect`** | 发送 RFC 1928 `CONNECT`（域名透传服务端解析），严格校验 `VER`、`REP`、`RSV == 0` 及 IPv4 / Domain / IPv6 三种变长 `BND.ADDR` + `BND.PORT` | 仅证明目标隧道建立成功 |
-| **5. `roundTrip`** | 仅在指定可控回显目标（`--echo-target`）时验证随机 nonce 双向收发一致性 | 证明真实应用数据转发畅通，捕获“握手成功但无转发”故障 |
+| **5. `roundTrip`** | 支持可控回显目标（`--echo-target`）随机 nonce 双向收发，或通过 `CONNECT` 复用同一套接字发送最小原始 HTTP/1.1 `GET` 校验 `2xx/3xx` 状态行（`--http-path` / `healthCheck.httpPath`） | 证明真实应用数据转发畅通，捕获“进程存活但隧道黑洞”假活故障 |
 
 ### 4.2 M1 Loopback 绑定强执行（Fail Closed）
 
 1. 模板默认显式绑定 `127.0.0.1`（或 `[::1]`）；外部配置无已校验或显式审阅的当前 `bindPolicy` 拒绝无人值守启动；已知配置违反策略在 `spawn` 前直接拒绝。
 2. 启动完成后，通过 `libproc` 扫描该受管进程全部实际监听套接字（含 IPv4 / IPv6 / `0.0.0.0` / `::` 通配重叠）：**一旦观测到违禁绑定（如声明 `loopbackOnly` 但实际监听通配地址，或 `metrics`/`control` 暴露至非本机地址），立即判就绪失败、终止该已验证 generation 并禁止自动重试**，同时输出实际监听地址与同端口附带协议明细。
 3. 任何认证凭据严禁拼入 `socks5://` URI、命令行参数或系统剪贴板。
+
+---
+
+## 5. 按需应用层健康检查、假活自愈与磁盘二进制变更感知
+
+### 5.1 应用层假活自愈（`HealthMonitor`）
+
+1. **按实例显式开启（默认关闭，零后台轮询）**：每个实例可在 `InstanceDefinition.healthCheck` 中声明 `target`（`host:port`）、可选 `httpPath`（如 `/generate_204`）、`intervalSec`（默认 `60`）、`timeoutMs`（默认 `5000`）与 `failureThreshold`（默认 `3`）。
+2. **纯 POSIX 低开销探测**：复用 `SOCKS5Verifier` 建立 `CONNECT` 隧道后在同一 fd 上执行应用层 HTTP 探活（不引入 `URLSession`），探测结果实时写回 `InstanceSupervisor` 健康态（`healthy | degraded | dead | unknown`、`latencyMs`、`consecutiveFailures`、`lastError`）。
+3. **指数退避自愈重启**：连续失败达到阈值后，走现有 `InstanceSupervisor.restart` 事务锁优雅重启，并按 **`15s → 60s → 300s → 900s`** 阶梯指数退避（15 分钟封顶）；任意一次探测成功即清零失败计数与退避阶梯。
+4. **切网与唤醒快速恢复**：`AppDelegate` 监听 macOS `NWPathMonitor` 与 `NSWorkspace.didWakeNotification`：彻底断网时暂停探测与自愈（省电免刷日志）；切网恢复或系统唤醒后经 **3 秒防抖** 触发即时探活，连续两次确认假活后秒级触发受退避保护的自愈重启。
+
+### 5.2 磁盘二进制变更感知（`binaryOutdated`）
+
+- 实例启动前 `ExecutableFileStat.capturePreExec` 持久化 `executableSHA256`；运行期快照通过 `UpgradeAcceptanceStore.fileSHA256Hex` 的 `(dev, ino, size, mtime)` stat 缓存比对配置路径 `expectedExecutablePath` 的当前磁盘摘要（同时兼容原子文件替换与符号链接切换）。
+- 磁盘摘要不一致时自动在 `piply status --json` 输出 `"binaryOutdated": true`，并在菜单栏与工作台展示可一键重启的 `Update` 徽章；重启生效后自动清零。

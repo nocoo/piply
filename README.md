@@ -5,14 +5,14 @@
 
 ## 这是什么
 
-Piply 将不同的本地传输程序统一为标准 SOCKS5（RFC 1928）端点。它面向需要在 macOS 上管理本机或局域网传输的使用者；不提供公共代理、系统级 VPN 或路由劫持。应用 `Piply.app` 与命令行 `piply` 共用核心，后者通过经身份验证的本地 Unix 域套接字访问应用。
+Piply 将不同的本地传输程序统一为标准 SOCKS5（RFC 1928）端点。它面向需要在 macOS 上管理本机或局域网传输的使用者；不提供公共转发服务、系统级 VPN 或路由劫持。应用 `Piply.app` 与命令行 `piply` 共用核心，后者通过经当前用户身份验证的 `0600` 本地 Unix 域套接字（`piply.sock`，无 TCP、免 Token）访问应用。
 
 ## 功能
 
 - 原生 Swift 6 / SwiftPM，零第三方 Swift 依赖；macOS 14+、Apple Silicon（`arm64`）。
 - 统一管理声明式 JSON 传输插件；内置 `ssh-socks` 与 `yamabiko`。
-- 进程托管、自动启动、日志脱敏，以及 5 阶段 SOCKS5 验证；可选的被动遥测和对等身份验证控制由插件声明。
-- `Piply.app` 菜单栏与 `piply` CLI；隐藏时不做后台轮询。发布包体积目标小于 8 MB，空闲 `phys_footprint` 目标小于 25 MiB。
+- 进程托管、自动启动、日志脱敏、5 阶段 SOCKS5 验证、按需开启的应用层健康检查与指数退避自愈（含切网/唤醒恢复）、以及磁盘二进制变更感知（`binaryOutdated`）。
+- `Piply.app` 菜单栏（绿/黄/红三态指示）与 `piply` CLI（`status`、`restart --all --wait-probe`、`check`、`logs --tail`、`--skill`）。发布包体积目标小于 8 MB，空闲 `phys_footprint` 目标小于 25 MiB。
 
 ## 使用
 
@@ -46,10 +46,11 @@ piply add \
   --auto-start \
   --json
 piply start lab-ssh --json
-piply probe lab-ssh --json
+piply status --json
+piply check lab-ssh --json
 ```
 
-`piply plugin list --json` 查看插件；`piply --help` 查看完整命令；`piply --skill` 输出内置操作技能。
+`piply plugin list --json` 查看插件；`piply --help` 查看完整命令；`piply --skill` 输出面向自动化与运维的完整内置 CLI 技能手册。
 
 ## 开发
 

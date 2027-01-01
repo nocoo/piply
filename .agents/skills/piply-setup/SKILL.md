@@ -101,18 +101,31 @@ piply add \
 
 > You can also register and edit instances graphically from the menu bar panel (**`+`**) or **Workspace → Instances → Add Instance**.
 
-## Step 4 · Start and Verify
+## Step 4 · Start, Enable Health Check (Optional), and Verify
 
 ```sh
 piply start <id> --json
-piply ls --json
-piply probe <id> --json
-piply logs <id> -n 40 --json
+piply status --json
+piply check <id> --json
+piply logs <id> --tail 40 --json
+```
+
+Optional: enable periodic end-to-end application-layer health checking and exponential-backoff self-healing:
+
+```sh
+piply set <id> \
+  --health-target <host:port> \
+  --health-http-path </path> \
+  --health-interval 60 \
+  --health-timeout 5000 \
+  --health-failures 3 \
+  --json
 ```
 
 Healthy baseline:
-- `observedState == "running"` in `piply ls --json`.
-- `listenerOwnership.status == "ok"` and `greeting.status == "ok"` in `piply probe <id> --json`.
+- `observedState == "running"`, `health == "healthy"`, and `binaryOutdated == false` in `piply status --json`.
+- `listenerOwnership.status == "ok"` and `greeting.status == "ok"` (plus `connect`/`roundTrip` when configured) in `piply check <id> --json`.
+- Run `piply --skill` anytime for the full offline CLI reference.
 - Click the **Piply** menu bar icon to confirm the endpoint appears with a green status dot, Copy button, and passive telemetry (when supported by the plugin).
 
 ## Common Setup Issues

@@ -72,5 +72,10 @@ Ensure the loopback addresses in `<id>.toml` match the flags passed to `piply ad
    ```
    - Intake runs **passiveRead** checks only (`telemetry.metrics`, `telemetry.status`), verifies exact wire version and unchanged canary launch identity/digests (`manifestSHA256` and `executableSHA256`), compares against `scripts/contracts/yamabiko-v1.json`, and writes `accepted-upgrades.json` while retaining prior verified receipts in `retained.yamabiko` so running fleet instances stay manageable during rolling updates and rollback.
 4. **Gate decision & promotion**:
-   - **Pass**: atomically swap the versioned symlink / binary path, restart one target instance first in `$DEPLOY_ROOT`, and verify with the same root: `piply --config-dir "$DEPLOY_ROOT" probe <id>`, `piply --config-dir "$DEPLOY_ROOT" plugin doctor yamabiko --instance <id>`, and confirm `piply --config-dir "$DEPLOY_ROOT" inspect <id> --json` reports `exits.select` supported before rolling remaining instances.
+   - **Pass**: atomically swap the versioned symlink / binary path (`~/.local/bin/yamabiko`), confirm `piply status --json` reports `"binaryOutdated": true` on running instances, restart one target instance first with post-restart probe verification:
+     ```sh
+     piply restart <id> --wait-probe --json
+     piply plugin doctor yamabiko --instance <id> --json
+     ```
+     Then roll remaining instances (`piply restart --all --wait-probe --json`) and confirm `piply status --json` shows `"binaryOutdated": false` and `"health": "healthy"`.
    - **Drift or failure**: immediately roll back to the preserved previous binary and compatible config (its prior receipt remains preserved in `retained.yamabiko` inside `$DEPLOY_ROOT/accepted-upgrades.json`). Hand sanitized drift paths (never raw configs or secrets) to `.agents/skills/piply-plugin-author/SKILL.md` to update `manifest.json` and golden fixtures before re-attempting the upgrade.

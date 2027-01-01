@@ -35,10 +35,10 @@
 
 | 分组 | 命令 | 功能说明 |
 | --- | --- | --- |
-| **实例生命周期** | `piply ls [--json]`<br>`piply inspect <id> [--raw] [--json]`<br>`piply start <id\|--all> [--json]`<br>`piply stop <id\|--all> [--timeout <sec>] [--json]`<br>`piply restart <id> [--json]` | 查询实例状态与解析后能力；`--raw` 仅输出白名单字段值与未知字段的安全 Schema 元数据（路径+类型，抑制值与动态 key）；批量操作返回逐项明细与汇总退出码 |
-| **实例配置** | `piply add --id <id> --plugin <plugin> --config-mode external\|template\|none ...`<br>`piply set <id> ...`<br>`piply rm <id> [--yes]` | 注册、更新、移除受管实例；强制校验互斥 `configSource`、`bindPolicy` 与端口冲突 |
-| **SOCKS5 协议测试** | `piply probe <id\|--all> [--connect-target host:port] [--echo-target host:port] [--json]` | 输出 5 阶段独立结果：`listenerOwnership`、`greeting`、`auth`、`connect`、`roundTrip` |
-| **日志** | `piply logs <id> [-n 100] [-f] [--json]` | 读取单一有界日志汇并应用脱敏正则与控制字符转义；`-f --json` 输出 NDJSON 事件帧 |
+| **实例状态与生命周期** | `piply status [--json]` / `piply ls [--json]`<br>`piply inspect <id> [--raw] [--json]`<br>`piply start <id\|--all> [--json]`<br>`piply stop <id\|--all> [--timeout <sec>] [--json]`<br>`piply restart <id\|--all> [--timeout <sec>] [--wait-probe] [--json]` | `status`/`ls` 返回完整运维字段（`pid`、`observedState`、`health`、`latencyMs`、`uptimeSec`、`restartCount`、`consecutiveFailures`、`lastError`、`binaryOutdated`、`logSignal`）；`restart` 支持 `--all` 与 `--wait-probe` 重启后探活确认；`--raw` 仅输出白名单字段值与未知字段的安全 Schema 元数据 |
+| **实例与探活配置** | `piply add --id <id> --plugin <plugin> --config-mode external\|template\|none ...`<br>`piply set <id> [--health-target host:port] [--health-http-path /path] [--health-interval 60] [--health-timeout 5000] [--health-failures 3] [--disable-health-check]`<br>`piply rm <id> [--yes]` | 注册、更新、移除受管实例与可选应用层健康检查参数；强制校验互斥 `configSource`、`bindPolicy` 与端口冲突 |
+| **SOCKS5 与应用层探活** | `piply check <id\|--all> [--timeout <sec>] [--connect-target host:port] [--http-path /path] [--json]`<br>`piply probe <id\|--all> [--connect-target host:port] [--http-path /path] [--echo-target host:port] [--json]` | 输出 5 阶段独立结果：`listenerOwnership`、`greeting`、`auth`、`connect`、`roundTrip`；未显式覆盖目标时自动复用实例已启用的 `healthCheck` 配置并同步更新运行时健康态 |
+| **日志** | `piply logs <id> [--tail 50 \| -n 100 \| --lines 100] [-f] [--json]` | 读取单一有界日志汇并应用脱敏正则与控制字符转义；`-f --json` 输出 NDJSON 事件帧 |
 | **L2 能力操作** | `piply exits <id> [--json]`<br>`piply switch <id> <exit-name> [--yes] [--json]`<br>`piply flows <id> [--json]`<br>`piply cut-flows <id> --name <pattern> --yes [--json]`<br>`piply probe-targets <id> [--json]` | 完全由插件清单与连接级身份证明驱动；不支持返回退出码 `2` `CAPABILITY_UNSUPPORTED`；`probe-targets` 仅用户显式触发；`cut-flows` 显式按名称及 `.name` 后缀批量匹配并展示预估命中数 |
 | **插件与契约诊断** | `piply plugin list\|show <id>\|validate <path>\|trust <id> [--yes]`<br>`piply plugin doctor <id> [--instance <inst>] [--json]` | `list`/`validate` 零外部执行；`doctor` 仅调用 `passiveRead` 端点，墙钟预算 `< 10s`，有界并发，明确区分 `timeout`、`unavailable`、`invalid` 与 `drift` |
 | **配置与自检** | `piply config show\|get <k>\|set <k> <v>\|path`<br>`piply doctor [--json]`<br>`piply --skill` | 原子配置管理、环境/权限/Socket/软链诊断与内置 Agent 手册 |
@@ -69,7 +69,7 @@
 
 ## 3. 内置 `--skill` 与项目级 `.agents/skills/` 维护体系
 
-- **内置 `piply --skill`**：编译期静态常量嵌入 `Sources/PiplyCore/Skill/EmbeddedSkill.swift`，在任何目录离线可用，所有示例命令均受 L4 在隔离打包 CLI 上自动验证。
+- **内置 `piply --skill`**：编译期静态常量嵌入 `Sources/PiplyCore/Skill/EmbeddedSkill.swift`，在任何目录离线输出面向自动化 Bot 与运维人员的完整 CLI 契约（含 Unix Socket 鉴权、5 核心运维命令、健康检查配置、`binaryOutdated` 升级重载闭环与退出码），所有示例命令均受测试校验。
 - **项目级 Skills（`.agents/skills/`）**：
 
 | Skill | 职责边界与核心交付 |

@@ -5,14 +5,14 @@
 
 ## What it does
 
-Piply unifies different local transport programs behind standard SOCKS5 (RFC 1928) endpoints. It is for people managing local or LAN transports on macOS; it does not provide a public proxy, a system-wide VPN, or route hijacking. `Piply.app` and the `piply` CLI share a core; the CLI reaches the app through an authenticated local Unix domain socket.
+Piply unifies different local transport programs behind standard SOCKS5 (RFC 1928) endpoints. It is for people managing local or LAN transports on macOS; it does not provide a public relay, a system-wide VPN, or route hijacking. `Piply.app` and the `piply` CLI share a core; the CLI reaches the app through a `0600` peer-authenticated local Unix domain socket (`piply.sock`, no TCP port, no token).
 
 ## Features
 
 - Native Swift 6 / SwiftPM with zero third-party Swift dependencies; macOS 14+, Apple Silicon (`arm64`).
 - Unified management for declarative JSON transport plugins; bundles `ssh-socks` and `yamabiko`.
-- Process supervision, automatic startup, redacted logs, and five-stage SOCKS5 verification; optional passive telemetry and peer-authenticated control are declared by plugins.
-- `Piply.app` menu bar and `piply` CLI; no background polling when hidden. The release bundle targets under 8 MB and idle `phys_footprint` under 25 MiB.
+- Process supervision, automatic startup, redacted logs, five-stage SOCKS5 verification, opt-in application-layer health checking with exponential-backoff self-healing (plus macOS network-change and wake recovery), and on-disk binary drift detection (`binaryOutdated`).
+- `Piply.app` menu bar (green/yellow/red status states) and `piply` CLI (`status`, `restart --all --wait-probe`, `check`, `logs --tail`, `--skill`). The release bundle targets under 8 MB and idle `phys_footprint` under 25 MiB.
 
 ## Usage
 
@@ -46,10 +46,11 @@ piply add \
   --auto-start \
   --json
 piply start lab-ssh --json
-piply probe lab-ssh --json
+piply status --json
+piply check lab-ssh --json
 ```
 
-Use `piply plugin list --json` to inspect plugins, `piply --help` for the complete command list, and `piply --skill` to print the embedded operational skill.
+Use `piply plugin list --json` to inspect plugins, `piply --help` for the complete command list, and `piply --skill` to print the detailed embedded CLI operational skill.
 
 ## Development
 

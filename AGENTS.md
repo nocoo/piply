@@ -19,6 +19,9 @@ Docs: [Index](docs/README.md) · [Architecture](docs/01-overview-and-architectur
 - Version source: root `VERSION` (`X.Y.Z`) drives `PiplyVersion.swift`, `Info.plist`, CLI `--version`, and `P1`.
 - Security: private directories `0700`, created files `0600`, external secret configs strictly owner-only regular non-symlink files with `(st_mode & 0o7777) in {0o400, 0o600}`.
 - Diagnostics: automatic sweeps (`plugin doctor`, `inspect`, passive UI refresh, upgrade intake) may only invoke `effectClass == passiveRead`; never emit unredacted raw values or secrets.
+- Health monitoring & self-healing: opt-in per instance via `healthCheck` (`target`, optional `httpPath`, `intervalSec`, `timeoutMs`, `failureThreshold`); uses pure POSIX `SOCKS5Verifier` `CONNECT` + HTTP status probe, exponential heal backoff (`15s -> 60s -> 300s -> 900s`), offline pause, and 3s debounced `NWPathMonitor` / `didWakeNotification` sweeps. Zero background polling when disabled.
+- Disk binary drift: running instances compare launch-time `executableSHA256` against the configured `expectedExecutablePath` via stat-cached POSIX SHA-256 and expose `binaryOutdated` in `piply status --json` and GUI badges.
+- CLI automation: online app exposes `0600` Unix socket (`<ConfigRoot>/piply.sock`, `LOCAL_PEERCRED` auth, no TCP/token); `piply --skill` outputs the embedded bot/operator reference and must stay synced with CLI changes, `docs/`, and `.agents/skills/`.
 - Mutations: control-plane writes require per-descriptor peer identity proof (Unix `LOCAL_PEERPID`/`LOCAL_PEERCRED`; TCP reversed `TSI_S_ESTABLISHED` 4-tuple matched via `libproc`), failing closed to identity-verified process signals.
 - Scope neutrality: repository code, docs, README, UI, CLI, and skills strictly describe local/LAN standard SOCKS5 endpoint management.
 
